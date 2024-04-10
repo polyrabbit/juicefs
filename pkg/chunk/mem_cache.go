@@ -158,7 +158,7 @@ func (c *memcache) cleanup() {
 		cnt++
 		if cnt > 1 {
 			logger.Debugf("remove %s from cache, age: %d", lastKey, now.Sub(lastValue.atime))
-			c.metrics.cacheEvicts.Add(1)
+			c.metrics.cacheEvicts.WithLabelValues("full").Add(1)
 			c.delete(lastKey, lastValue.page)
 			cnt = 0
 			if !c.full() {
@@ -194,7 +194,7 @@ func (c *memcache) cleanupExpire() {
 			if v.atime.Before(cutoff) {
 				deleted++
 				freed += int64(cap(v.page.Data))
-				c.metrics.cacheEvicts.Add(1)
+				c.metrics.cacheEvicts.WithLabelValues("expired").Add(1)
 				c.delete(k, v.page)
 			}
 		}

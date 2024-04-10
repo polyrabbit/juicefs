@@ -324,10 +324,10 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
 		err := store.storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
 		used := time.Since(st)
 		logRequest("PUT", key, "", reqID, err, used)
-		store.objectDataBytes.WithLabelValues("PUT", sc).Add(float64(len(p.Data)))
-		store.objectReqsHistogram.WithLabelValues("PUT", sc).Observe(used.Seconds())
+		store.objectDataBytes.WithLabelValues("PUT", sc, "full").Add(float64(len(p.Data)))
+		store.objectReqsHistogram.WithLabelValues("PUT", sc, "full").Observe(used.Seconds())
 		if err != nil {
-			store.objectReqErrors.Add(1)
+			store.objectReqErrors.WithLabelValues("PUT", utils.ErrLabel(err)).Add(1)
 		}
 		return err
 	}, store.conf.PutTimeout)
@@ -346,9 +346,9 @@ func (store *cachedStore) delete(key string) error {
 		err = nil
 	}
 	logRequest("DELETE", key, "", reqID, err, used)
-	store.objectReqsHistogram.WithLabelValues("DELETE", "").Observe(used.Seconds())
+	store.objectReqsHistogram.WithLabelValues("DELETE", "", "full").Observe(used.Seconds())
 	if err != nil {
-		store.objectReqErrors.Add(1)
+		store.objectReqErrors.WithLabelValues("DELETE", utils.ErrLabel(err)).Add(1)
 	}
 	return err
 }
@@ -444,8 +444,8 @@ func (s *wSlice) upload(indx int) {
 				if !stageState.CompareAndSwap(stagePending, stageAbandoned) {
 					_ = s.store.bcache.removeStage(key)
 				}
-				if !errors.Is(err, errStageConcurrency) {
-					s.store.stageBlockErrors.Add(1)
+				s.store.stageBlockErrors.WithLabelValues(utils.RootError(err).Error()).Add(1)
+				if !errors.Is(err, errStageConcurrency) && !errors.Is(err, errStageTooSmall) && !errors.Is(err, remoteStageErr) {
 					logger.Warnf("write %s to disk: %s, upload it directly", key, err)
 				}
 			} else {
@@ -696,10 +696,10 @@ type cachedStore struct {
 	cacheMissBytes      prometheus.Counter
 	cacheReadHist       prometheus.Histogram
 	objectReqsHistogram *prometheus.HistogramVec
-	objectReqErrors     prometheus.Counter
+	objectReqErrors     *prometheus.CounterVec
 	objectDataBytes     *prometheus.CounterVec
 	stageBlockDelay     prometheus.Counter
-	stageBlockErrors    prometheus.Counter
+	stageBlockErrors    *prometheus.CounterVec
 }
 
 func logRequest(typeStr, key, param, reqID string, err error, used time.Duration) {
@@ -757,13 +757,13 @@ func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page,
 	if errors.Is(err, context.Canceled) {
 		return 0, err
 	}
-	store.objectDataBytes.WithLabelValues("GET", res.sc).Add(float64(res.n))
-	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
+	store.objectDataBytes.WithLabelValues("GET", res.sc, "partial").Add(float64(res.n))
+	store.objectReqsHistogram.WithLabelValues("GET", res.sc, "partial").Observe(used.Seconds())
 	if err == nil {
 		store.fetcher.fetch(key)
 		return res.n, nil
 	}
-	store.objectReqErrors.Add(1)
+	store.objectReqErrors.WithLabelValues("GET", utils.ErrLabel(err)).Add(1)
 	if errors.Is(err, utils.ErrFuncTimeout) {
 		return 0, err
 	}
@@ -824,10 +824,10 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	if store.downLimit != nil && compressed {
 		store.downLimit.Wait(int64(res.n))
 	}
-	store.objectDataBytes.WithLabelValues("GET", res.sc).Add(float64(res.n))
-	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
+	store.objectDataBytes.WithLabelValues("GET", res.sc, "full").Add(float64(res.n))
+	store.objectReqsHistogram.WithLabelValues("GET", res.sc, "full").Observe(used.Seconds())
 	if err != nil {
-		store.objectReqErrors.Add(1)
+		store.objectReqErrors.WithLabelValues("GET", utils.ErrLabel(err)).Add(1)
 		return fmt.Errorf("get %s: %s", key, err)
 	}
 	if compressed {
@@ -974,23 +974,23 @@ func (store *cachedStore) initMetrics() {
 		Name:    "object_request_durations_histogram_seconds",
 		Help:    "Object requests latency distributions.",
 		Buckets: prometheus.ExponentialBuckets(0.01, 1.5, 25),
-	}, []string{"method", "storage_class"})
-	store.objectReqErrors = prometheus.NewCounter(prometheus.CounterOpts{
+	}, []string{"method", "storage_class", "range"})
+	store.objectReqErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "object_request_errors",
 		Help: "failed requests to object store",
-	})
+	}, []string{"method", "error"})
 	store.objectDataBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "object_request_data_bytes",
 		Help: "Object requests size in bytes.",
-	}, []string{"method", "storage_class"})
+	}, []string{"method", "storage_class", "range"})
 	store.stageBlockDelay = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "staging_block_delay_seconds",
 		Help: "Total seconds of delay for staging blocks",
 	})
-	store.stageBlockErrors = prometheus.NewCounter(prometheus.CounterOpts{
+	store.stageBlockErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "staging_block_errors",
 		Help: "Total errors when staging blocks",
-	})
+	}, []string{"error"})
 }
 
 func (store *cachedStore) regMetrics(reg prometheus.Registerer) {

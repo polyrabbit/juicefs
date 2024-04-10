@@ -1151,7 +1151,7 @@ func (m *redisMeta) txn(ctx Context, txf func(tx *redis.Tx) error, keys ...strin
 	h := uint(khash.Sum32())
 
 	start := time.Now()
-	defer func() { m.txDist.Observe(time.Since(start).Seconds()) }()
+	defer func(op string) { m.txDist.WithLabelValues(op).Observe(time.Since(start).Seconds()) }(callerName(ctx))
 
 	m.txLock(h)
 	defer m.txUnlock(h)

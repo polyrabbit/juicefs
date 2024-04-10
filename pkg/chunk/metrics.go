@@ -24,7 +24,7 @@ import (
 type cacheManagerMetrics struct {
 	cacheDrops      prometheus.Counter
 	cacheWrites     prometheus.Counter
-	cacheEvicts     prometheus.Counter
+	cacheEvicts     *prometheus.CounterVec
 	cacheWriteBytes prometheus.Counter
 	cacheWriteHist  prometheus.Histogram
 	stageBlocks     prometheus.Gauge
@@ -67,10 +67,10 @@ func (c *cacheManagerMetrics) initMetrics() {
 		Name: "blockcache_writes",
 		Help: "written cached block",
 	})
-	c.cacheEvicts = prometheus.NewCounter(prometheus.CounterOpts{
+	c.cacheEvicts = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "blockcache_evicts",
 		Help: "evicted cache blocks",
-	})
+	}, []string{"reason"})
 	c.cacheWriteBytes = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "blockcache_write_bytes",
 		Help: "write bytes of cached block",

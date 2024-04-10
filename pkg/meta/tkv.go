@@ -1100,7 +1100,7 @@ func (m *kvMeta) txn(ctx Context, f func(tx *kvTxn) error, inodes ...Ino) error 
 		return syscall.EROFS
 	}
 	start := time.Now()
-	defer func() { m.txDist.Observe(time.Since(start).Seconds()) }()
+	defer func(op string) { m.txDist.WithLabelValues(op).Observe(time.Since(start).Seconds()) }(callerName(ctx))
 	defer m.txBatchLock(inodes...)()
 	var (
 		lastErr error

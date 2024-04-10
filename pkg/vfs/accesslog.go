@@ -29,23 +29,15 @@ import (
 )
 
 var (
-	opsDurationsHistogram = prometheus.NewHistogram(prometheus.HistogramOpts{
+	opsDurationsHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "fuse_ops_durations_histogram_seconds",
 		Help:    "Operations latency distributions.",
 		Buckets: prometheus.ExponentialBuckets(0.00001, 1.8, 29), // should cover range of `objectReqsHistogram`
-	})
-	opsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "fuse_ops_total",
-		Help: "Total number of operations.",
-	}, []string{"method"})
-	opsDurations = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "fuse_ops_durations_seconds",
-		Help: "Operations latency in seconds.",
 	}, []string{"method"})
 	opsIOErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "fuse_ops_io_errors",
 		Help: "Number of IO errors.",
-	}, []string{"errno"})
+	}, []string{"method", "errno"})
 )
 
 type logReader struct {
@@ -65,11 +57,9 @@ func init() {
 
 func logit(ctx Context, method string, err syscall.Errno, format string, args ...interface{}) {
 	used := ctx.Duration()
-	opsDurationsHistogram.Observe(used.Seconds())
-	opsTotal.WithLabelValues(method).Inc()
-	opsDurations.WithLabelValues(method).Add(used.Seconds())
+	opsDurationsHistogram.WithLabelValues(method).Observe(used.Seconds())
 	if err != 0 {
-		opsIOErrors.WithLabelValues(utils.ErrnoName(err)).Inc()
+		opsIOErrors.WithLabelValues(method, utils.ErrnoName(err)).Inc()
 	}
 	readerLock.RLock()
 	defer readerLock.RUnlock()

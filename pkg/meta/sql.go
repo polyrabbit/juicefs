@@ -1232,7 +1232,7 @@ func (m *dbMeta) txn(f func(s *xorm.Session) error, inodes ...Ino) error {
 		return syscall.EROFS
 	}
 	start := time.Now()
-	defer func() { m.txDist.Observe(time.Since(start).Seconds()) }()
+	defer func(op string) { m.txDist.WithLabelValues(op).Observe(time.Since(start).Seconds()) }(callerName(context.TODO()))
 
 	if m.Name() == "sqlite3" {
 		// sqlite only allow one writer at a time
@@ -1268,7 +1268,7 @@ func (m *dbMeta) txn(f func(s *xorm.Session) error, inodes ...Ino) error {
 
 func (m *dbMeta) roTxn(ctx context.Context, f func(s *xorm.Session) error) error {
 	start := time.Now()
-	defer func() { m.txDist.Observe(time.Since(start).Seconds()) }()
+	defer func(op string) { m.txDist.WithLabelValues(op).Observe(time.Since(start).Seconds()) }(callerName(ctx))
 	s := m.db.NewSession()
 	defer s.Close()
 	var opt sql.TxOptions
@@ -1329,7 +1329,7 @@ func (m *dbMeta) roTxn(ctx context.Context, f func(s *xorm.Session) error) error
 
 func (m *dbMeta) simpleTxn(ctx context.Context, f func(s *xorm.Session) error) error {
 	start := time.Now()
-	defer func() { m.txDist.Observe(time.Since(start).Seconds()) }()
+	defer func(op string) { m.txDist.WithLabelValues(op).Observe(time.Since(start).Seconds()) }(callerName(ctx))
 	s := m.spool.Get().(*xorm.Session)
 	defer m.spool.Put(s)
 

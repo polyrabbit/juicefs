@@ -396,7 +396,7 @@ func (cache *cacheStore) cleanupExpire() {
 					freed += int64(v.size + 4096)
 					cache.used -= int64(v.size + 4096)
 					todel = append(todel, k)
-					cache.m.cacheEvicts.Add(1)
+					cache.m.cacheEvicts.WithLabelValues("expired").Add(1)
 				}
 			}
 		}
@@ -869,7 +869,7 @@ func (cache *cacheStore) cleanupFull() {
 		todel = append(todel, k)
 
 		logger.Debugf("remove %s from cache, age: %ds", k, now-item.atime)
-		cache.m.cacheEvicts.Add(1)
+		cache.m.cacheEvicts.WithLabelValues("full").Add(1)
 
 		if int64(cache.keys.len()) <= num && cache.used <= goal {
 			break
