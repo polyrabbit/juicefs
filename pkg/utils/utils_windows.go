@@ -115,3 +115,5 @@ func SetUmask(umask int) int {
 func ErrnoName(err syscall.Errno) string {
 	return strconv.Itoa(int(err))
 }
+
+func FlushDirtyPages() {}
