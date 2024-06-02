@@ -24,6 +24,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -166,6 +167,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 	go c.refreshCacheKeys()
 	go c.scanStaging()
 	go c.checkTimeout()
+	go c.cleanStaleCaches()
 	return c
 }
 
@@ -413,6 +415,146 @@ func (cache *cacheStore) cleanupExpire() {
 		todel = todel[:0]
 		time.Sleep(interval / 1000 * time.Duration((cnt+1-deleted)*1000/(cnt+1)))
 	}
+}
+
+func (cache *cacheStore) cleanStaleCaches() {
+	if _, err := os.Stat(cache.dir); err != nil {
+		logger.Infof("Failed to stat cache dir %s, err: %v", cache.dir, err)
+		return
+	}
+	basename := filepath.Base(cache.dir)
+	if _, err := uuid.Parse(basename); err != nil {
+		logger.Infof("Cache dir does not ends with UUID, skip cleaning: %s", cache.dir)
+		return
+	}
+	parentPath := filepath.Dir(strings.TrimRight(cache.dir, "/"))
+
+	switch filepath.Base(parentPath) {
+	case "jfsCache", "cache":
+	default:
+		logger.Infof("Parent directory is not cache dir, skip cleaning: %s", parentPath)
+		return
+	}
+	utils.SleepWithJitter(time.Minute) // Avoid too many scans at startup
+
+	for {
+		sevenDaysAgo := time.Now().AddDate(0, 0, -7)
+		start := time.Now()
+		var err error
+		var scaned, deleted uint64
+
+		// gpfs doesnot support xattr, so we use mtime as a marker to reduce overhead to gpfs
+		if info, err := os.Stat(parentPath); err != nil {
+			logger.Warnf("Failed to stat %s: %v", parentPath, err)
+		} else if time.Since(info.ModTime()) <= 3*time.Hour {
+			goto skipScan // the legendary goto
+		} else if err = os.Chtimes(parentPath, time.Now(), time.Now()); err != nil {
+			logger.Warnf("Failed to update mtime of %s: %v", parentPath, err)
+		} else {
+			logger.Infof("Will clean up stale cache in %s, mtime=%s", parentPath, info.ModTime())
+		}
+
+		err = RandomWalkDir(parentPath, func(path string, d fs.DirEntry, err error) error {
+			if time.Since(start) > 2*time.Hour || deleted >= 1200000 {
+				return filepath.SkipAll
+			}
+			if strings.HasPrefix(path, cache.dir) { // skip self
+				return filepath.SkipDir
+			}
+			scaned++
+			if err != nil {
+				logger.Warnf("Failed to walk %s: %v", path, err)
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				logger.Warnf("Failed to get info for %s: %v", path, err)
+				return err
+			}
+			atime := getAtime(info)
+			if atime.IsZero() || (!info.IsDir() && atime.After(sevenDaysAgo)) || (info.IsDir() && info.ModTime().After(sevenDaysAgo)) { // readdir will update atime of directory
+				return nil
+			}
+			if info.IsDir() {
+				if err := os.Remove(path); err == nil { // try to clear empty dir (including staging dir)
+					logger.Debugf("Removed empty dir %s, atime: %s, mtime: %s", path, atime, info.ModTime())
+					cache.m.cacheEvicts.WithLabelValues("stale").Inc()
+					deleted++
+					return filepath.SkipDir // otherwise, walk will readdir this deleted dir
+				}
+				return nil
+			} else if strings.Count(filepath.Base(path), "_") == 2 { // maybe a cache file
+				if getNlink(info) > 1 {
+					logger.Warnf("Maybe a staging file? %s, age %s", path, time.Now().Sub(getAtime(info)))
+					return nil
+				}
+				err = os.Remove(path)
+				if err != nil {
+					logger.Warnf("Failed to remove stale cache file %s: %v", path, err)
+				} else {
+					logger.Debugf("Removed stale cache file %s, atime %v", path, getAtime(info))
+					cache.m.cacheEvicts.WithLabelValues("stale").Inc()
+					deleted++
+				}
+			} else if filepath.Base(path) == ".lock" {
+				parent := filepath.Dir(path)
+				if dirents, err := os.ReadDir(parent); err != nil {
+					logger.Warnf("Failed to read dir %s: %v", parent, err)
+					return nil
+				} else if len(dirents) > 1 { // only .lock is expected
+					logger.Debugf("Still has %d dirents when %q is accessed %s ago?", len(dirents), path, time.Since(atime))
+					return nil
+				}
+				if err = os.Remove(path); err != nil {
+					logger.Warnf("Failed to remove stale cache lock file %s: %v", path, err)
+				} else {
+					logger.Debugf("Removed stale cache lock file %s", path)
+					cache.m.cacheEvicts.WithLabelValues("stale").Inc()
+					deleted++
+				}
+			} else {
+				logger.Warnf("Skip unknown file %s", path)
+			}
+			return nil
+		})
+		logger.Infof("Scanned %d files in %s, deleted %d stale files, cost %s, err %v", scaned, parentPath, deleted, time.Since(start), err)
+	skipScan:
+		utils.SleepWithJitter(time.Hour * 24)
+	}
+}
+
+func RandomWalkDir(root string, fn func(string, fs.DirEntry, error) error) error {
+	var walkFn func(string, fs.DirEntry, error) error
+	walkFn = func(path string, d fs.DirEntry, err error) error {
+		if usrErr := fn(path, d, err); usrErr != nil {
+			if usrErr == filepath.SkipDir && d.IsDir() {
+				usrErr = nil
+			}
+			return usrErr
+		}
+		if d.IsDir() {
+			dirEntries, dirErr := os.ReadDir(path)
+			if dirErr != nil {
+				return dirErr
+			}
+			rand.Shuffle(len(dirEntries), func(i, j int) {
+				dirEntries[i], dirEntries[j] = dirEntries[j], dirEntries[i]
+			})
+			for _, entry := range dirEntries {
+				subPath := filepath.Join(path, entry.Name())
+				if err := walkFn(subPath, entry, nil); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	info, err := os.Lstat(root)
+	walkErr := walkFn(root, fs.FileInfoToDirEntry(info), err)
+	if walkErr == filepath.SkipDir || walkErr == filepath.SkipAll {
+		walkErr = nil
+	}
+	return walkErr
 }
 
 func (cache *cacheStore) refreshCacheKeys() {
