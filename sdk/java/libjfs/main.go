@@ -77,6 +77,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/push"
+	"github.com/prometheus/common/expfmt"
 	"github.com/sirupsen/logrus"
 )
 
@@ -468,7 +469,7 @@ func updateAllCtx(name string, user, groups string) {
 }
 
 func push2Gateway(pushGatewayAddr, pushAuth string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
-	pusher := push.New(pushGatewayAddr, "juicefs").Gatherer(registry)
+	pusher := push.New(pushGatewayAddr, "juicefs").Format(expfmt.FmtText).Gatherer(registry)
 	for k, v := range commonLabels {
 		pusher.Grouping(k, v)
 	}
@@ -612,9 +613,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		var registerer prometheus.Registerer
 		var registry *prometheus.Registry
 		if jConf.PushGateway != "" || jConf.PushGraphite != "" || jConf.PushRemoteWrite != "" || jConf.Caller == CALLER_PYTHON {
-			commonLabels := prometheus.Labels{"vol_name": name, "mp": "sdk-" + strconv.Itoa(os.Getpid())}
+			commonLabels := prometheus.Labels{"vol_name": name, "mp": "sdk-" + strconv.Itoa(os.Getpid()), "juicefs_version": version.Version()}
 			if h, err := os.Hostname(); err == nil {
 				commonLabels["instance"] = h
+				commonLabels["pod"] = h
 			} else {
 				logger.Warnf("cannot get hostname: %s", err)
 			}

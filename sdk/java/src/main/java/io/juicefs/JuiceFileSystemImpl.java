@@ -90,7 +90,8 @@ public class JuiceFileSystemImpl extends FileSystem {
   public static final String gitVer = loadVersion();
 
   static String loadVersion() {
-    try (InputStream in = JuiceFileSystemImpl.class.getClassLoader().getResourceAsStream("juicefs-ver.properties")) {
+    try (InputStream in =
+        JuiceFileSystemImpl.class.getClassLoader().getResourceAsStream("juicefs-ver.properties")) {
       Properties prop = new Properties();
       prop.load(in);
       return prop.getProperty("git.commit.id.abbrev");
@@ -146,15 +147,17 @@ public class JuiceFileSystemImpl extends FileSystem {
   private Random random = new Random();
 
   private static final String USERNAME_UID_PATTERN = "[a-zA-Z0-9_-]+:[0-9]+";
-  private static final String GROUPNAME_GID_USERNAMES_PATTERN = "[a-zA-Z0-9_-]+:[0-9]+:[,a-zA-Z0-9_-]+";
+  private static final String GROUPNAME_GID_USERNAMES_PATTERN =
+      "[a-zA-Z0-9_-]+:[0-9]+:[,a-zA-Z0-9_-]+";
 
   /*
-    go call back
-  */
+   * go call back
+   */
   private static Libjfs.LogCallBack callBack;
 
   public static interface Libjfs {
-    long jfs_init(Pointer credential, int size, String name, String jsonConf, String user, String group, String superuser, String supergroup);
+    long jfs_init(Pointer credential, int size, String name, String jsonConf, String user, String group, String superuser,
+        String supergroup);
 
     void jfs_update_uid_grouping(String name, String uidstr, String grouping);
 
@@ -246,7 +249,7 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
 
     @Override
-    public void call(String msg){
+    public void call(String msg) {
       try {
         // 2022/12/20 14:48:30.808303 juicefs[80976] <ERROR>: error msg [main.go:357]
         msg = msg.trim();
@@ -267,7 +270,8 @@ public class JuiceFileSystemImpl extends FileSystem {
               break;
           }
         }
-      } catch (Throwable ignored){}
+      } catch (Throwable ignored) {
+      }
     }
 
     @Override
@@ -303,13 +307,14 @@ public class JuiceFileSystemImpl extends FileSystem {
     } else if (errno == ENOTDIR) {
       return new ParentNotDirectoryException();
     } else if (errno == ENOENT) {
-      return new FileNotFoundException(pStr+ ": not found");
+      return new FileNotFoundException(pStr + ": not found");
     } else if (errno == EACCESS) {
       try {
         FileStatus stat = getFileStatusInternalNoException(p);
         if (stat != null) {
           FsPermission perm = stat.getPermission();
-          return new AccessControlException(String.format("Permission denied: user=%s, path=\"%s\":%s:%s:%s%s", user, p,
+          return new AccessControlException(
+              String.format("Permission denied: user=%s, path=\"%s\":%s:%s:%s%s", user, p,
                   stat.getOwner(), stat.getGroup(), stat.isDirectory() ? "d" : "-", perm));
         }
       } catch (Exception e) {
@@ -367,6 +372,34 @@ public class JuiceFileSystemImpl extends FileSystem {
     return uri;
   }
 
+  private String getMetaConf(Configuration conf, String key, String value) {
+    boolean enableUrlConcate = conf.getBoolean("juicefs.meta.urlconcate", true);
+    if (enableUrlConcate) {
+      String url = conf.get("juicefs.meta.url",
+          "tikv://10.130.17.67:2379,10.130.17.68:2379,10.130.17.71:2379");
+      if (url != null) {
+        return url + "/" + name;
+      } else {
+        LOG.error("if juicefs.meta.url concate is enabled, juicefs.meta.url should be set");
+        throw new HadoopIllegalArgumentException(
+            "if juicefs.meta.urlconcate is enabled, juicefs.meta.url should be set");
+      }
+    } else {
+      return getConf(conf, key, "");
+    }
+  }
+
+  private void setDefaultValueAboutCache(JSONObject obj, Configuration conf) {
+    String sparkLocalDir = System.getenv("SPARK_LOCAL_DIRS");
+    if (sparkLocalDir != null && !sparkLocalDir.isEmpty()) {
+      obj.put("cacheDir", getConf(conf, "cache-dir", sparkLocalDir + "/jfsCache"));
+      obj.put("cacheSize", getConf(conf, "cache-size", "20G"));
+    } else {
+      obj.put("cacheDir", getConf(conf, "cache-dir", "memory"));
+      obj.put("cacheSize", getConf(conf, "cache-size", "100"));
+    }
+  }
+
   private String getConf(Configuration conf, String key, String value) {
     String v = conf.get("juicefs." + key, value);
     if (name != null && !name.equals("")) {
@@ -388,7 +421,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       throw new IOException("name is required");
     }
 
-    blocksize = conf.getLongBytes("juicefs.block.size", conf.getLongBytes("dfs.blocksize", 128 << 20));
+    blocksize =
+        conf.getLongBytes("juicefs.block.size", conf.getLongBytes("dfs.blocksize", 128 << 20));
     minBufferSize = conf.getInt("juicefs.min-buffer-size", 128 << 10);
     cacheReplica = Integer.parseInt(getConf(conf, "cache-replica", "1"));
     fileChecksumEnabled = Boolean.parseBoolean(getConf(conf, "file.checksum", "false"));
@@ -403,7 +437,6 @@ public class JuiceFileSystemImpl extends FileSystem {
     supergroup = getConf(conf, "supergroup", conf.get("dfs.permissions.superusergroup", "supergroup"));
     isBackGroundTask = conf.getBoolean("juicefs.internal-bg-task", false);
     boolean asSuperFs = isSuperGroupFileSystem || isBackGroundTask;
-
     synchronized (JuiceFileSystemImpl.class) {
       if (callBack == null) {
         callBack = new LogCallBackImpl(lib);
@@ -432,14 +465,15 @@ public class JuiceFileSystemImpl extends FileSystem {
       obj.put("realUser", ugi.getRealUser().getShortUserName());
     }
 
-    String[] keys = new String[]{"meta",};
+    String[] keys = new String[] {"meta",};
     for (String key : keys) {
-      obj.put(key, getConf(conf, key, ""));
+      obj.put(key, getMetaConf(conf, key, ""));
     }
-    String[] bkeys = new String[]{"debug", "writeback"};
+    String[] bkeys = new String[] {"debug", "writeback"};
     for (String key : bkeys) {
       obj.put(key, Boolean.valueOf(getConf(conf, key, "false")));
     }
+    setDefaultValueAboutCache(obj, conf);
     String subdir = getConf(conf, "subdir", "");
     if (!subdir.isEmpty()) {
       // Support multiple subdirs separated by comma
@@ -494,10 +528,11 @@ public class JuiceFileSystemImpl extends FileSystem {
     obj.put("ioRetries", Integer.valueOf(getConf(conf, "io-retries", "10")));
     obj.put("getTimeout", getConf(conf, "get-timeout", getConf(conf, "object-timeout", "5")));
     obj.put("putTimeout", getConf(conf, "put-timeout", getConf(conf, "object-timeout", "60")));
-    obj.put("memorySize", getConf(conf, "memory-size", "300"));
-    obj.put("prefetch", Integer.valueOf(getConf(conf, "prefetch", "1")));
-    obj.put("readahead", getConf(conf, "max-readahead", "0"));
-    obj.put("pushGateway", getConf(conf, "push-gateway", ""));
+    obj.put("memorySize", getConf(conf, "memory-size", "500"));
+    obj.put("prefetch", Integer.valueOf(getConf(conf, "prefetch", "0")));
+    obj.put("readahead", getConf(conf, "max-readahead", "1M"));
+    obj.put("pushGateway",
+        getConf(conf, "push-gateway", "http://10.191.49.61:8429/api/v1/import/prometheus"));
     obj.put("pushInterval", getConf(conf, "push-interval", "10"));
     obj.put("pushAuth", getConf(conf, "push-auth", ""));
     obj.put("pushLabels", getConf(conf, "push-labels", ""));
@@ -533,19 +568,21 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
     if (withStreamCapability) {
       try {
-        constructor = Class.forName("io.juicefs.JuiceFileSystemImpl$BufferedFSOutputStreamWithStreamCapabilities")
-                .getConstructor(OutputStream.class, Integer.TYPE, String.class);
+        constructor = Class
+            .forName("io.juicefs.JuiceFileSystemImpl$BufferedFSOutputStreamWithStreamCapabilities")
+            .getConstructor(OutputStream.class, Integer.TYPE, String.class);
       } catch (ClassNotFoundException | NoSuchMethodException e) {
         throw new RuntimeException(e);
       }
     }
     // for hadoop compatibility
-    boolean hasAclMtd = ReflectionUtil.hasMethod(FileStatus.class.getName(), "hasAcl", (String[]) null);
+    boolean hasAclMtd =
+        ReflectionUtil.hasMethod(FileStatus.class.getName(), "hasAcl", (String[]) null);
     if (hasAclMtd) {
-      fileStatusConstructor = ReflectionUtil.getConstructor(FileStatus.class,
-          long.class, boolean.class, int.class, long.class, long.class,
-          long.class, FsPermission.class, String.class, String.class, Path.class,
-          Path.class, boolean.class, boolean.class, boolean.class);
+      fileStatusConstructor =
+          ReflectionUtil.getConstructor(FileStatus.class, long.class, boolean.class, int.class,
+              long.class, long.class, long.class, FsPermission.class, String.class, String.class,
+              Path.class, Path.class, boolean.class, boolean.class, boolean.class);
       if (fileStatusConstructor == null) {
         throw new IOException("incompatible hadoop version");
       }
@@ -735,7 +772,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       setStorageIds = clazz.getMethod("setStorageIds", String[].class);
     } catch (ClassNotFoundException e) {
       throw new IllegalStateException(
-              "Hadoop version was incompatible, current hadoop version is:\t" + VersionInfo.getVersion());
+          "Hadoop version was incompatible, current hadoop version is:\t"
+              + VersionInfo.getVersion());
     } catch (NoSuchMethodException e) {
       setStorageIds = null;
     }
@@ -762,7 +800,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
 
     // try try try ...
-    while (StubLoader.getFailureCause() != null && (System.currentTimeMillis() - start) < loadMaxTime * 1000) {
+    while (StubLoader.getFailureCause() != null
+        && (System.currentTimeMillis() - start) < loadMaxTime * 1000) {
       LOG.warn("StubLoader load failed, it'll be retried!");
       try {
         Thread.interrupted();
@@ -898,7 +937,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     return libjfsLibraryLoader.load(libFile.getAbsolutePath());
   }
 
-  private static Libjfs loadExistLib(LibraryLoader<Libjfs> libjfsLibraryLoader, File dir, String name, File libFile) {
+  private static Libjfs loadExistLib(LibraryLoader<Libjfs> libjfsLibraryLoader, File dir,
+      String name, File libFile) {
     File currentUserLib = new File(dir, System.getProperty("user.name") + "-" + name);
     if (currentUserLib.exists()) {
       return libjfsLibraryLoader.load(currentUserLib.getAbsolutePath());
@@ -1015,9 +1055,9 @@ public class JuiceFileSystemImpl extends FileSystem {
       return new BlockLocation[0];
     }
     if (cacheReplica <= 0) {
-      String[] name = new String[]{"localhost:50010"};
-      String[] host = new String[]{"localhost"};
-      return new BlockLocation[]{new BlockLocation(name, host, 0L, file.getLen())};
+      String[] name = new String[] {"localhost:50010"};
+      String[] host = new String[] {"localhost"};
+      return new BlockLocation[] {new BlockLocation(name, host, 0L, file.getLen())};
     }
     BgTaskUtil.putTask(name, "Node fetcher", this::initCache, 10, 10, TimeUnit.MINUTES);
     if (file.getLen() <= start + len) {
@@ -1088,7 +1128,7 @@ public class JuiceFileSystemImpl extends FileSystem {
       if (remaining > Integer.MAX_VALUE) {
         return Integer.MAX_VALUE;
       }
-      return (int)remaining;
+      return (int) remaining;
     }
 
     @Override
@@ -1209,10 +1249,12 @@ public class JuiceFileSystemImpl extends FileSystem {
 
       long np = position + n;
       if (np > fileLen) {
-        throw new EOFException(String.format("Unable to skip %s bytes (position=%s, fileSize=%s): %s", n, position, fileLen, np));
+        throw new EOFException(String.format(
+            "Unable to skip %s bytes (position=%s, fileSize=%s): %s", n, position, fileLen, np));
       }
       position = np;
     }
+
     @Override
     public synchronized long skip(long n) throws IOException {
       if (n < 0)
@@ -1249,7 +1291,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     statistics.incrementReadOps(1);
     ByteBuffer fileLen = ByteBuffer.allocate(8);
     fileLen.order(ByteOrder.nativeOrder());
-    int fd = lib.jfs_open(Thread.currentThread().getId(), handle, normalizePath(f), fileLen, MODE_MASK_R);
+    int fd = lib.jfs_open(Thread.currentThread().getId(), handle, normalizePath(f), fileLen,
+        MODE_MASK_R);
     if (fd < 0) {
       throw error(fd, f);
     }
@@ -1288,8 +1331,7 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
 
     @Override
-    public void flush() throws IOException {
-    }
+    public void flush() throws IOException {}
 
     public void hflush() throws IOException {
       int r = lib.jfs_flush(Thread.currentThread().getId(), fd);
@@ -1312,7 +1354,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       if (b.length - off < len) {
         throw new IndexOutOfBoundsException();
       }
-      int done = lib.jfs_write(Thread.currentThread().getId(), fd, ByteBuffer.wrap(b, off, len), len);
+      int done =
+          lib.jfs_write(Thread.currentThread().getId(), fd, ByteBuffer.wrap(b, off, len), len);
       if (done == EINVAL)
         throw new IOException("stream was closed");
       if (done < 0)
@@ -1324,7 +1367,8 @@ public class JuiceFileSystemImpl extends FileSystem {
 
     @Override
     public void write(int b) throws IOException {
-      int done = lib.jfs_write(Thread.currentThread().getId(), fd, ByteBuffer.wrap(new byte[]{(byte) b}), 1);
+      int done = lib.jfs_write(Thread.currentThread().getId(), fd,
+          ByteBuffer.wrap(new byte[] {(byte) b}), 1);
       if (done == EINVAL)
         throw new IOException("stream was closed");
       if (done < 0)
@@ -1415,12 +1459,13 @@ public class JuiceFileSystemImpl extends FileSystem {
   }
 
   static class BufferedFSOutputStreamWithStreamCapabilities extends BufferedFSOutputStream
-          implements StreamCapabilities {
+      implements StreamCapabilities {
     public BufferedFSOutputStreamWithStreamCapabilities(OutputStream out) {
       super(out);
     }
 
-    public BufferedFSOutputStreamWithStreamCapabilities(OutputStream out, int size, String hflushMethod) {
+    public BufferedFSOutputStreamWithStreamCapabilities(OutputStream out, int size,
+        String hflushMethod) {
       super(out, size, hflushMethod);
     }
 
@@ -1436,7 +1481,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       return superGroupFileSystem.append(f, bufferSize, progress);
     }
     statistics.incrementWriteOps(1);
-    int fd = lib.jfs_open(Thread.currentThread().getId(), handle, normalizePath(f), null, MODE_MASK_W);
+    int fd =
+        lib.jfs_open(Thread.currentThread().getId(), handle, normalizePath(f), null, MODE_MASK_W);
     if (fd < 0)
       throw error(fd, f);
     long r = lib.jfs_lseek(Thread.currentThread().getId(), fd, 0, 2);
@@ -1457,7 +1503,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
     statistics.incrementWriteOps(1);
     while (true) {
-      int fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f), permission.toShort(), uMask.toShort());
+      int fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f),
+          permission.toShort(), uMask.toShort());
       if (fd == ENOENT) {
         Path parent = makeQualified(f).getParent();
         try {
@@ -1498,13 +1545,15 @@ public class JuiceFileSystemImpl extends FileSystem {
       }
     }
     statistics.incrementWriteOps(1);
-    int fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f), permission.toShort(), uMask.toShort());
+    int fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f),
+        permission.toShort(), uMask.toShort());
     while (fd == EEXIST) {
       if (!flag.contains(CreateFlag.OVERWRITE) || isDirectory(f)) {
         throw new FileAlreadyExistsException("File already exists: " + f);
       }
       delete(f, false);
-      fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f), permission.toShort(), uMask.toShort());
+      fd = lib.jfs_create(Thread.currentThread().getId(), handle, normalizePath(f),
+          permission.toShort(), uMask.toShort());
     }
     if (fd < 0) {
       throw error(fd, makeQualified(f).getParent());
@@ -1512,18 +1561,21 @@ public class JuiceFileSystemImpl extends FileSystem {
     return createFsDataOutputStream(f, bufferSize, fd, 0L);
   }
 
-  private FSDataOutputStream createFsDataOutputStream(Path f, int bufferSize, int fd, long startPosition) throws IOException {
+  private FSDataOutputStream createFsDataOutputStream(Path f, int bufferSize, int fd,
+      long startPosition) throws IOException {
     FSOutputStream out = new FSOutputStream(fd, f);
     if (withStreamCapability) {
       try {
         return new FSDataOutputStream(
-                (OutputStream) constructor.newInstance(out, checkBufferSize(bufferSize), hflushMethod), statistics, startPosition);
+            (OutputStream) constructor.newInstance(out, checkBufferSize(bufferSize), hflushMethod),
+            statistics, startPosition);
       } catch (InstantiationException | IllegalAccessException | InvocationTargetException e) {
         throw new RuntimeException(e);
       }
     } else {
-      return new FSDataOutputStream(new BufferedFSOutputStream(out, checkBufferSize(bufferSize), hflushMethod),
-              statistics, startPosition);
+      return new FSDataOutputStream(
+          new BufferedFSOutputStream(out, checkBufferSize(bufferSize), hflushMethod), statistics,
+          startPosition);
     }
   }
 
@@ -1538,7 +1590,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     String combineMode = getConf().get("dfs.checksum.combine.mode", "MD5MD5CRC");
     if (!combineMode.equals("MD5MD5CRC"))
       return null;
-    DataChecksum.Type ctype = DataChecksum.Type.valueOf(getConf().get("dfs.checksum.type", "CRC32C"));
+    DataChecksum.Type ctype =
+        DataChecksum.Type.valueOf(getConf().get("dfs.checksum.type", "CRC32C"));
     if (ctype.size != 4)
       return null;
 
@@ -1609,8 +1662,7 @@ public class JuiceFileSystemImpl extends FileSystem {
     for (Path src : srcs) {
       if (!makeQualified(src).getParent().equals(dp)) {
         throw new HadoopIllegalArgumentException("Source file " + normalizePath(src)
-                + " is not in the same directory with the target "
-                + normalizePath(dst));
+            + " is not in the same directory with the target " + normalizePath(dst));
       }
     }
     byte[][] srcbytes = new byte[srcs.length][];
@@ -1626,7 +1678,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       buf.putByte(offset + srcbytes[i].length, (byte) 0);
       offset += srcbytes[i].length + 1;
     }
-    int r = lib.jfs_concat(Thread.currentThread().getId(), handle, normalizePath(dst), buf, bufsize);
+    int r =
+        lib.jfs_concat(Thread.currentThread().getId(), handle, normalizePath(dst), buf, bufsize);
     if (r < 0) {
       if (r == ENOENT) {
         if (!exists(dst)) {
@@ -1660,13 +1713,15 @@ public class JuiceFileSystemImpl extends FileSystem {
     if (dstStr.startsWith(srcStr) && (dstStr.charAt(srcStr.length()) == Path.SEPARATOR_CHAR)) {
       return false;
     }
-    int r = lib.jfs_rename(Thread.currentThread().getId(), handle, normalizePath(src), normalizePath(dst));
+    int r = lib.jfs_rename(Thread.currentThread().getId(), handle, normalizePath(src),
+        normalizePath(dst));
     if (r == EEXIST) {
       try {
         FileStatus st = getFileStatus(dst);
         if (st.isDirectory()) {
           dst = new Path(dst, src.getName());
-          r = lib.jfs_rename(Thread.currentThread().getId(), handle, normalizePath(src), normalizePath(dst));
+          r = lib.jfs_rename(Thread.currentThread().getId(), handle, normalizePath(src),
+              normalizePath(dst));
         } else {
           return false;
         }
@@ -1683,6 +1738,7 @@ public class JuiceFileSystemImpl extends FileSystem {
       throw error(r, src);
     return true;
   }
+
 
   @Override
   public boolean truncate(Path f, long newLength) throws IOException {
@@ -1754,7 +1810,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     return new ContentSummary(size, files, dirs, quota, size, spaceQuota);
   }
 
-  private FileStatus newFileStatus(Path p, Pointer buf, int size, boolean readlink) throws IOException {
+  private FileStatus newFileStatus(Path p, Pointer buf, int size, boolean readlink)
+      throws IOException {
     int mode = buf.getInt(0);
     boolean isdir = ((mode >>> 31) & 1) == 1; // Go
     int stickybit = (mode >>> 20) & 1;
@@ -1772,7 +1829,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       return new FileStatus(length, isdir, 1, blocksize, mtime, atime, perm, user, group, p);
     } else {
       try {
-        return fileStatusConstructor.newInstance(length, isdir, 1, blocksize, mtime, atime, perm, user, group, null, p, hasAcl, false, false);
+        return fileStatusConstructor.newInstance(length, isdir, 1, blocksize, mtime, atime, perm,
+            user, group, null, p, hasAcl, false, false);
       } catch (Exception e) {
         throw new IOException("construct fileStatus failed", e);
       }
@@ -1793,7 +1851,7 @@ public class JuiceFileSystemImpl extends FileSystem {
       throw new FileNotFoundException(f.toString());
     }
     if (r == ENOTDIR) {
-      return new FileStatus[]{getFileStatus(f)};
+      return new FileStatus[] {getFileStatus(f)};
     }
 
     FileStatus[] results;
@@ -1857,7 +1915,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     String path = normalizePath(f);
     if ("/".equals(path))
       return true;
-    int r = lib.jfs_mkdir(Thread.currentThread().getId(), handle, path, permission.toShort(), uMask.toShort());
+    int r = lib.jfs_mkdir(Thread.currentThread().getId(), handle, path, permission.toShort(),
+        uMask.toShort());
     if (r == 0 || r == EEXIST && !isFile(f)) {
       return true;
     } else if (r == ENOENT) {
@@ -1876,7 +1935,11 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
     statistics.incrementReadOps(1);
     try {
-      return getFileStatusInternal(f, true);
+      FileStatus fileStatus = getFileStatusInternal(f, true);
+      if (LOG.isDebugEnabled()) {
+        LOG.debug("File status: " + fileStatus);
+      }
+      return fileStatus;
     } catch (ParentNotDirectoryException e) {
       throw new FileNotFoundException(f.toString());
     }
@@ -1934,7 +1997,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       return;
     }
     statistics.incrementWriteOps(1);
-    int r = lib.jfs_chmod(Thread.currentThread().getId(), handle, normalizePath(p), permission.toShort());
+    int r = lib.jfs_chmod(Thread.currentThread().getId(), handle, normalizePath(p),
+        permission.toShort());
     if (r != 0)
       throw error(r, p);
   }
@@ -1954,7 +2018,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       return;
     }
     statistics.incrementWriteOps(1);
-    int r = lib.jfs_setOwner(Thread.currentThread().getId(), handle, normalizePath(p), username, groupname);
+    int r = lib.jfs_setOwner(Thread.currentThread().getId(), handle, normalizePath(p), username,
+        groupname);
     if (r != 0)
       throw error(r, p);
   }
@@ -2021,7 +2086,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     do {
       bufsize *= 2;
       buf = Memory.allocate(Runtime.getRuntime(lib), bufsize);
-      r = lib.jfs_getXattr(Thread.currentThread().getId(), handle, normalizePath(path), name, buf, bufsize);
+      r = lib.jfs_getXattr(Thread.currentThread().getId(), handle, normalizePath(path), name, buf,
+          bufsize);
     } while (r == bufsize);
     if (r == ENOATTR || r == ENODATA)
       return null; // attr not found
@@ -2063,7 +2129,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     do {
       bufsize *= 2;
       buf = Memory.allocate(Runtime.getRuntime(lib), bufsize);
-      r = lib.jfs_listXattr(Thread.currentThread().getId(), handle, normalizePath(path), buf, bufsize);
+      r = lib.jfs_listXattr(Thread.currentThread().getId(), handle, normalizePath(path), buf,
+          bufsize);
     } while (r == bufsize);
     if (r < 0)
       throw error(r, path);
@@ -2143,8 +2210,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     buf.putShort(6, (short) -1);
     buf.putShort(8, (short) 0);
     buf.putShort(10, (short) 0);
-    int r = lib.jfs_setfacl(Thread.currentThread().getId(), handle, normalizePath(path), scope.ordinal() + 1, buf,
-        6 * 2);
+    int r = lib.jfs_setfacl(Thread.currentThread().getId(), handle, normalizePath(path),
+        scope.ordinal() + 1, buf, 6 * 2);
     if (r == ENOATTR || r == ENODATA)
       return;
     if (r < 0)
@@ -2170,7 +2237,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     removeAclInternal(path, AclEntryScope.DEFAULT);
   }
 
-  private void setAclInternal(Path path, AclEntryScope scope, List<AclEntry> aclSpec) throws IOException {
+  private void setAclInternal(Path path, AclEntryScope scope, List<AclEntry> aclSpec)
+      throws IOException {
     if (aclSpec.size() == 0)
       return;
     short userperm = -1, groupperm = -1, otherperm = -1, maskperm = -1;
@@ -2232,8 +2300,8 @@ public class JuiceFileSystemImpl extends FileSystem {
         off += 1;
       }
     }
-    int r = lib.jfs_setfacl(Thread.currentThread().getId(), handle, normalizePath(path), scope.ordinal() + 1, buf,
-        12 + namedaclsize);
+    int r = lib.jfs_setfacl(Thread.currentThread().getId(), handle, normalizePath(path),
+        scope.ordinal() + 1, buf, 12 + namedaclsize);
     if (r == ENOTSUP) {
       throw new IOException("Invalid ACL: only directories may have a default ACL");
     }
@@ -2248,8 +2316,8 @@ public class JuiceFileSystemImpl extends FileSystem {
     do {
       bufsize *= 2;
       buf = Memory.allocate(Runtime.getRuntime(lib), bufsize);
-      r = lib.jfs_getfacl(Thread.currentThread().getId(), handle, normalizePath(path), scope.ordinal() + 1, buf,
-          bufsize);
+      r = lib.jfs_getfacl(Thread.currentThread().getId(), handle, normalizePath(path),
+          scope.ordinal() + 1, buf, bufsize);
     } while (r == -100);
     if (r == ENOATTR || r == ENODATA) {
       return Lists.newArrayList();
@@ -2269,16 +2337,20 @@ public class JuiceFileSystemImpl extends FileSystem {
     List<AclEntry> entries = new ArrayList<>();
     AclEntry.Builder builder = new AclEntry.Builder().setScope(scope);
     if (userperm != -1) {
-      entries.add(builder.setType(AclEntryType.USER).setPermission(FsAction.values()[userperm]).build());
+      entries.add(
+          builder.setType(AclEntryType.USER).setPermission(FsAction.values()[userperm]).build());
     }
     if (groupperm != -1) {
-      entries.add(builder.setType(AclEntryType.GROUP).setPermission(FsAction.values()[groupperm]).build());
+      entries.add(
+          builder.setType(AclEntryType.GROUP).setPermission(FsAction.values()[groupperm]).build());
     }
     if (otherperm != -1) {
-      entries.add(builder.setType(AclEntryType.OTHER).setPermission(FsAction.values()[otherperm]).build());
+      entries.add(
+          builder.setType(AclEntryType.OTHER).setPermission(FsAction.values()[otherperm]).build());
     }
     if (maskperm != -1) {
-      entries.add(builder.setType(AclEntryType.MASK).setPermission(FsAction.values()[maskperm]).build());
+      entries.add(
+          builder.setType(AclEntryType.MASK).setPermission(FsAction.values()[maskperm]).build());
     }
 
     for (int i = 0; i < namedusers + namedgroups; i++) {
@@ -2286,8 +2358,8 @@ public class JuiceFileSystemImpl extends FileSystem {
       off += name.length() + 1;
       short perm = buf.getShort(off);
       off += 2;
-      entries.add(builder.setType(i < namedusers ? AclEntryType.USER : AclEntryType.GROUP).setName(name)
-          .setPermission(FsAction.values()[perm]).build());
+      entries.add(builder.setType(i < namedusers ? AclEntryType.USER : AclEntryType.GROUP)
+          .setName(name).setPermission(FsAction.values()[perm]).build());
     }
     Collections.sort(entries, AclTransformation.ACL_ENTRY_COMPARATOR);
     return entries;

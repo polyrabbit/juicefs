@@ -152,7 +152,7 @@ type FileSystem struct {
 
 	readSizeHistogram     prometheus.Histogram
 	writtenSizeHistogram  prometheus.Histogram
-	opsDurationsHistogram prometheus.Histogram
+	opsDurationsHistogram *prometheus.HistogramVec
 
 	registry *prometheus.Registry
 
@@ -200,11 +200,11 @@ func NewFileSystem(conf *vfs.Config, m meta.Meta, d chunk.ChunkStore, registry *
 			Help:    "size of write distributions.",
 			Buckets: prometheus.LinearBuckets(4096, 4096, 32),
 		}),
-		opsDurationsHistogram: prometheus.NewHistogram(prometheus.HistogramOpts{
+		opsDurationsHistogram: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "sdk_ops_durations_histogram_seconds",
 			Help:    "Operations latency distributions.",
 			Buckets: prometheus.ExponentialBuckets(0.00001, 1.8, 29),
-		}),
+		}, []string{"method"}),
 		registry: registry,
 	}
 
@@ -298,7 +298,9 @@ func (fs *FileSystem) InvalidateAttr(ino Ino) {
 
 func (fs *FileSystem) log(ctx LogContext, format string, args ...interface{}) {
 	used := ctx.Duration()
-	fs.opsDurationsHistogram.Observe(used.Seconds())
+	//assume all format string start with method and blank
+	method := strings.Split(format, " ")[0]
+	fs.opsDurationsHistogram.WithLabelValues(method).Observe(used.Seconds())
 	if fs.logBuffer == nil {
 		return
 	}

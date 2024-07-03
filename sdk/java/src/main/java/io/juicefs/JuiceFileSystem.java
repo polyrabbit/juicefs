@@ -15,12 +15,22 @@
  */
 package io.juicefs;
 
-import io.juicefs.utils.BgTaskUtil;
-import io.juicefs.utils.PatchUtil;
+import java.io.IOException;
+import java.net.URI;
+import java.security.PrivilegedExceptionAction;
+import java.util.concurrent.TimeUnit;
+
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.classification.InterfaceStability;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.*;
+import org.apache.hadoop.fs.ContentSummary;
+import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.fs.FileChecksum;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.FilterFileSystem;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.Trash;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.security.token.Token;
@@ -28,10 +38,8 @@ import org.apache.hadoop.util.Progressable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
-import java.net.URI;
-import java.security.PrivilegedExceptionAction;
-import java.util.concurrent.TimeUnit;
+import io.juicefs.utils.BgTaskUtil;
+import io.juicefs.utils.PatchUtil;
 
 /****************************************************************
  * Implement the FileSystem API for JuiceFS
@@ -46,32 +54,37 @@ public class JuiceFileSystem extends FilterFileSystem {
 
   static {
     PatchUtil.patchBefore("org.apache.flink.runtime.fs.hdfs.HadoopRecoverableFsDataOutputStream",
-            "waitUntilLeaseIsRevoked",
-            new String[]{"org.apache.hadoop.fs.FileSystem", "org.apache.hadoop.fs.Path"},
-            "if (fs instanceof io.juicefs.JuiceFileSystem) {\n" +
-                    "            return ((io.juicefs.JuiceFileSystem)fs).isFileClosed(path);\n" +
-                    "        }");
+        "waitUntilLeaseIsRevoked",
+        new String[] {"org.apache.hadoop.fs.FileSystem", "org.apache.hadoop.fs.Path"},
+        "if (fs instanceof io.juicefs.JuiceFileSystem) {\n"
+            + "            return ((io.juicefs.JuiceFileSystem)fs).isFileClosed(path);\n"
+            + "        }");
   }
 
   private synchronized static void patchDistCpChecksum() {
     if (distcpPatched)
       return;
     PatchUtil.patchBefore("org.apache.hadoop.tools.mapred.RetriableFileCopyCommand",
-            "compareCheckSums",
-            null,
-            "if (sourceFS.getFileStatus(source).getBlockSize() != targetFS.getFileStatus(target).getBlockSize()) {return ;}");
+        "compareCheckSums", null,
+        "if (sourceFS.getFileStatus(source).getBlockSize() != targetFS.getFileStatus(target).getBlockSize()) {return ;}");
     distcpPatched = true;
   }
 
   @Override
   public void initialize(URI uri, Configuration conf) throws IOException {
-    super.initialize(uri, conf);
-    fileChecksumEnabled = Boolean.parseBoolean(getConf(conf, "file.checksum", "false"));
-    boolean asBgTask = conf.getBoolean("juicefs.internal-bg-task", false);
-    if (!asBgTask && !Boolean.parseBoolean(getConf(conf, "disable-trash-emptier", "false"))) {
-      BgTaskUtil.startTrashEmptier(uri.getHost(), () -> {
-        runTrashEmptier(uri, conf);
-      }, 10, TimeUnit.MINUTES);
+    try {
+      super.initialize(uri, conf);
+    } catch (IOException e) {
+      LOG.warn("Fail to use fuse mount, fallback to java sdk.", e);
+      super.fs = new JuiceFileSystemImpl();
+      super.initialize(uri, conf);
+      fileChecksumEnabled = Boolean.parseBoolean(getConf(conf, "file.checksum", "false"));
+      boolean asBgTask = conf.getBoolean("juicefs.internal-bg-task", false);
+      if (!asBgTask && !Boolean.parseBoolean(getConf(conf, "disable-trash-emptier", "false"))) {
+        BgTaskUtil.startTrashEmptier(uri.getHost(), () -> {
+          runTrashEmptier(uri, conf);
+        }, 10, TimeUnit.MINUTES);
+      }
     }
   }
 
@@ -103,7 +116,8 @@ public class JuiceFileSystem extends FilterFileSystem {
   }
 
   public JuiceFileSystem() {
-    super(new JuiceFileSystemImpl());
+
+    super(new JuiceFileSystemWithFuseImpl());
   }
 
   @Override
@@ -116,12 +130,18 @@ public class JuiceFileSystem extends FilterFileSystem {
     return fs.getScheme();
   }
 
-  public FSDataOutputStream create(Path f, boolean overwrite, int bufferSize, short replication, long blockSize, Progressable progress) throws IOException {
-    return fs.create(f, FsPermission.getFileDefault(), overwrite, bufferSize, replication, blockSize, progress);
+  @Override
+  public FSDataOutputStream create(Path f, boolean overwrite, int bufferSize, short replication,
+      long blockSize, Progressable progress) throws IOException {
+    return fs.create(f, FsPermission.getFileDefault(), overwrite, bufferSize, replication,
+        blockSize, progress);
   }
 
-  public FSDataOutputStream createNonRecursive(Path f, boolean overwrite, int bufferSize, short replication, long blockSize, Progressable progress) throws IOException {
-    return fs.createNonRecursive(f, FsPermission.getFileDefault(), overwrite, bufferSize, replication, blockSize, progress);
+  @Override
+  public FSDataOutputStream createNonRecursive(Path f, boolean overwrite, int bufferSize,
+      short replication, long blockSize, Progressable progress) throws IOException {
+    return fs.createNonRecursive(f, FsPermission.getFileDefault(), overwrite, bufferSize,
+        replication, blockSize, progress);
   }
 
   @Override

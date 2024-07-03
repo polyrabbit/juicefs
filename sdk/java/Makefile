@@ -1,4 +1,5 @@
 GOROOT=$(shell go env GOROOT)
+WORKDIR=$(shell pwd)/../..
 
 all: package
 
@@ -26,10 +27,13 @@ win-package: ../../pkg/*/*.go libjfs/*.go
 package-all: libjfs-all
 	mvn clean package -B -Dmaven.test.skip=true
 
+deploy-to-maven-repo: libjfs.so
+	mvn clean deploy -B -T 8 -Pndp-repo -Dmaven.test.skip=true  -Dmaven.javadoc.skip=true -Dgpg.skip=true -DskipNexusStaging=true
+
 libjfs-all: libjfs.so
 	docker run --rm \
 		-v ~/go/pkg/mod:/go/pkg/mod \
-		-v ~/work/juicefs/juicefs:/go/src/github.com/juicedata/juicefs \
+		-v $(WORKDIR):/go/src/github.com/juicedata/juicefs \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-w /go/src/github.com/juicedata/juicefs/sdk/java/libjfs \
 		--entrypoint=/bin/bash \
@@ -40,7 +44,7 @@ libjfs.so:
 	docker run --rm \
 		-v ~/go/pkg/mod:/go/pkg/mod \
 		-v $(GOROOT):/go \
-        -v ~/work/juicefs/juicefs:/go/src/github.com/juicedata/juicefs \
+        -v $(WORKDIR):/go/src/github.com/juicedata/juicefs \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -w /go/src/github.com/juicedata/juicefs/sdk/java/libjfs \
         juicedata/sdk-builder \
