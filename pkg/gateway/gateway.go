@@ -56,7 +56,7 @@ const (
 	metaBucket     = ".sys"
 	bucketLockDir  = ".bucket-locks"
 	bucketTrashDir = ".bucket-trash"
-	subDirPrefix   = 3 // 16^3=4096 slots
+	subDirPrefix   = 2 // 16^3=4096 slots
 )
 
 var mctx meta.Context
@@ -96,6 +96,8 @@ type jfsObjects struct {
 	gConf    *Config
 }
 
+type JfsObjects = jfsObjects
+
 func (n *jfsObjects) PutObjectMetadata(ctx context.Context, s string, s2 string, options minio.ObjectOptions) (minio.ObjectInfo, error) {
 	return minio.ObjectInfo{}, minio.NotImplemented{}
 }
@@ -118,7 +120,17 @@ func (n *jfsObjects) IsReady(_ context.Context) bool {
 }
 
 func (n *jfsObjects) Shutdown(ctx context.Context) error {
-	return n.fs.Close()
+	if err := n.fs.Close(); err != nil {
+		logger.Warnf("Close fs error: %s", err)
+	}
+	if err := n.fs.Meta().CloseSession(); err != nil {
+		logger.Warnf("Close session error: %s", err)
+	}
+	err := n.fs.Meta().Shutdown()
+	if err != nil {
+		logger.Warnf("Shutdown meta error: %s", err)
+	}
+	return err
 }
 
 func (n *jfsObjects) StorageInfo(ctx context.Context) (info minio.StorageInfo, errors []error) {
@@ -1486,7 +1498,7 @@ func (n *jfsObjects) cleanupDir(dir string) bool {
 	deleted := 0
 	for _, entry := range entries {
 		dirPath := n.path(dir, string(entry.Name))
-		if entry.Attr.Typ == meta.TypeDirectory && len(entry.Name) == subDirPrefix {
+		if entry.Attr.Typ == meta.TypeDirectory && len(entry.Name) <= 3 {
 			if !n.cleanupDir(strings.TrimPrefix(dirPath, "/")) {
 				continue
 			}
@@ -1494,7 +1506,7 @@ func (n *jfsObjects) cleanupDir(dir string) bool {
 			logger.Warnf("unexpected file path: %s", dirPath)
 			continue
 		}
-		if now.Sub(time.Unix(entry.Attr.Mtime, 0)) > 7*24*time.Hour {
+		if now.Sub(time.Unix(entry.Attr.Mtime, 0)) > 24*time.Hour {
 			if errno = n.fs.Rmr(mctx, dirPath, true, meta.RmrDefaultThreads); errno != 0 {
 				logger.Errorf("failed to delete expired temporary files path: %s, err: %s", dirPath, errno)
 			} else {

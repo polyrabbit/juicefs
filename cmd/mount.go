@@ -37,6 +37,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v2"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -82,7 +83,7 @@ $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
 	}
 }
 
-func exposeMetrics(c *cli.Context, registerer prometheus.Registerer, registry *prometheus.Registry) string {
+func exposeMetrics(c *cli.Context, registerer prometheus.Registerer, gatherers prometheus.Gatherer) string {
 	var ip, port string
 	// default set
 	ip, port, err := net.SplitHostPort(c.String("metrics"))
@@ -92,8 +93,9 @@ func exposeMetrics(c *cli.Context, registerer prometheus.Registerer, registry *p
 	go metric.UpdateMetrics(registerer)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(
-		registry,
+		gatherers,
 		promhttp.HandlerOpts{
+			ErrorLog: log.New(logger.WriterLevel(logrus.WarnLevel), "", 0),
 			// Opt into OpenMetrics to support exemplars.
 			EnableOpenMetrics: true,
 		},

@@ -20,29 +20,29 @@
 package cmd
 
 import (
-	"context"
-	"errors"
+	"fmt"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path"
-	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/metric"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
-
-	jfsgateway "github.com/juicedata/juicefs/pkg/gateway"
+	"github.com/minio/minio/cmd/config/api"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/urfave/cli/v2"
 
 	mcli "github.com/minio/cli"
-	"github.com/minio/minio-go/v7/pkg/s3utils"
 	minio "github.com/minio/minio/cmd"
+	mconfig "github.com/minio/minio/cmd/config"
 )
 
 func cmdGateway() *cli.Command {
@@ -55,6 +55,12 @@ func cmdGateway() *cli.Command {
 		&cli.StringFlag{
 			Name:  "access-log",
 			Usage: "path for JuiceFS access log",
+			Value: "juicefs-access.log",
+		},
+		&cli.StringFlag{
+			Name:  "push-gateway",
+			Usage: "address of Prometheus PushGateway",
+			Value: "http://10.191.49.61:8429/api/v1/import/prometheus",
 		},
 		&cli.BoolFlag{
 			Name:    "background",
@@ -76,6 +82,7 @@ func cmdGateway() *cli.Command {
 		&cli.BoolFlag{
 			Name:  "keep-etag",
 			Usage: "keep the ETag for uploaded objects",
+			Value: true, // rclone uses etag so it won't re-send again
 		},
 		&cli.StringFlag{
 			Name:  "umask",
@@ -101,6 +108,11 @@ func cmdGateway() *cli.Command {
 		&cli.StringFlag{
 			Name:  "domain",
 			Usage: "domain for virtual-host-style requests",
+			Value: "jfs.i-stepfun.com,jfs-qy.i-stepfun.com,jfs.stepfun-inc.com",
+		},
+		&cli.StringFlag{
+			Name:  "fallback-meta",
+			Usage: "fallback meta url when all builtin metas are not available, used for external deployment",
 		},
 		&cli.StringFlag{
 			Name:  "refresh-iam-interval",
@@ -136,76 +148,87 @@ Details: https://juicefs.com/docs/community/s3_gateway`,
 }
 
 func gateway(c *cli.Context) error {
-	setup(c, 2)
+	setup(c, 1)
 	ak := os.Getenv("MINIO_ROOT_USER")
 	if ak == "" {
 		ak = os.Getenv("MINIO_ACCESS_KEY")
 	}
 	if len(ak) < 3 {
-		logger.Fatalf("MINIO_ROOT_USER should be specified as an environment variable with at least 3 characters")
+		logger.Warnf("MINIO_ROOT_USER should be specified as an environment variable with at least 3 characters")
 	}
 	sk := os.Getenv("MINIO_ROOT_PASSWORD")
 	if sk == "" {
 		sk = os.Getenv("MINIO_SECRET_KEY")
 	}
 	if len(sk) < 8 {
-		logger.Fatalf("MINIO_ROOT_PASSWORD should be specified as an environment variable with at least 8 characters")
+		logger.Warnf("MINIO_ROOT_PASSWORD should be specified as an environment variable with at least 8 characters")
 	}
-	if c.IsSet("domain") {
+	if c.String("domain") != "" {
 		os.Setenv("MINIO_DOMAIN", c.String("domain"))
+		for _, d := range strings.Split(c.String("domain"), ",") {
+			bucketDomains = append(bucketDomains, "."+d)
+		}
+	}
+	if c.String("fallback-meta") != "" {
+		fallbackMeta = c.String("fallback-meta")
+		logger.Infof("Fallback meta url is set to %q", fallbackMeta)
 	}
 
 	if c.IsSet("refresh-iam-interval") {
 		os.Setenv("MINIO_REFRESH_IAM_INTERVAL", c.String("refresh-iam-interval"))
 	}
 
-	metaAddr := c.Args().Get(0)
-	listenAddr := c.Args().Get(1)
-	conf, jfs := initForSvc(c, c.String("mountpoint"), "s3gateway", metaAddr, listenAddr)
+	os.Setenv("MINIO_PROMETHEUS_AUTH_TYPE", "public")
+	os.Setenv(mconfig.EnvRootUser, "jfsadmindog")
+	os.Setenv(mconfig.EnvRootPassword, "godnimdasfj")
+	os.Setenv(api.EnvAPIRequestsMax, "500") // unlimited requests cause pod unresponsive/oom, and reduce tikv pressure
 
-	umask, err := strconv.ParseUint(c.String("umask"), 8, 16)
-	if err != nil {
-		logger.Fatalf("invalid umask %q: %s", c.String("umask"), err)
-	}
-	bucket := c.String("bucket-name")
-	if bucket == "" {
-		bucket = conf.Format.Name
-	} else {
-		if strings.HasPrefix(bucket, minio.MinioMetaBucket) {
-			logger.Fatalf("bucket name %q cannot start with %q", bucket, minio.MinioMetaBucket)
-		}
-		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
-			logger.Fatalf("invalid bucket name %q: %s", bucket, err)
-		}
-	}
-	readonly := c.Bool("read-only")
-	jfsGateway, err = jfsgateway.NewJFSGateway(
-		jfs,
-		conf,
-		&jfsgateway.Config{
-			MultiBucket: c.Bool("multi-buckets"),
-			Bucket:      bucket,
-			KeepEtag:    c.Bool("keep-etag"),
-			Umask:       uint16(umask),
-			ObjTag:      c.Bool("object-tag"),
-			ObjMeta:     c.Bool("object-meta"),
-			HeadDir:     c.Bool("head-dir"),
-			HideDir:     c.Bool("hide-dir-object"),
-			ReadOnly:    readonly,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if readonly {
-		os.Setenv("JUICEFS_META_READ_ONLY", "1")
-	} else {
-		if _, err := jfsGateway.GetBucketInfo(context.Background(), minio.MinioMetaBucket); errors.As(err, &minio.BucketNotFound{}) {
-			if err := jfsGateway.MakeBucketWithLocation(context.Background(), minio.MinioMetaBucket, minio.BucketOptions{}); err != nil {
-				logger.Warnf("init MinioMetaBucket error %s: %s", minio.MinioMetaBucket, err)
-			}
-		}
-	}
+	// metaAddr := c.Args().Get(0)
+	listenAddr := c.Args().Get(0)
+	// conf, jfs := initForSvc(c, c.String("mountpoint"), "s3gateway", metaAddr, listenAddr)
+	//
+	// umask, err := strconv.ParseUint(c.String("umask"), 8, 16)
+	// if err != nil {
+	// 	logger.Fatalf("invalid umask %q: %s", c.String("umask"), err)
+	// }
+	// bucket := c.String("bucket-name")
+	// if bucket == "" {
+	// 	bucket = conf.Format.Name
+	// } else {
+	// 	if strings.HasPrefix(bucket, minio.MinioMetaBucket) {
+	// 		logger.Fatalf("bucket name %q cannot start with %q", bucket, minio.MinioMetaBucket)
+	// 	}
+	// 	if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
+	// 		logger.Fatalf("invalid bucket name %q: %s", bucket, err)
+	// 	}
+	// }
+	jfsGateway = NewTenantGateway(c)
+
+	// jfsGateway, err = jfsgateway.NewJFSGateway(
+	// 	jfs,
+	// 	conf,
+	// 	&jfsgateway.Config{
+	// 		MultiBucket: c.Bool("multi-buckets"),
+	// 		KeepEtag:    c.Bool("keep-etag"),
+	// 		Umask:       uint16(umask),
+	// 		ObjTag:      c.Bool("object-tag"),
+	// 		ObjMeta:     c.Bool("object-meta"),
+	// 		HeadDir:     c.Bool("head-dir"),
+	// 		HideDir:     c.Bool("hide-dir-object"),
+	// 	},
+	// )
+	// if err != nil {
+	// 	return err
+	// }
+	// if c.IsSet("read-only") {
+	// 	os.Setenv("JUICEFS_META_READ_ONLY", "1")
+	// } else {
+	// 	if _, err := jfsGateway.GetBucketInfo(context.Background(), minio.MinioMetaBucket); errors.As(err, &minio.BucketNotFound{}) {
+	// 		if err := jfsGateway.MakeBucketWithLocation(context.Background(), minio.MinioMetaBucket, minio.BucketOptions{}); err != nil {
+	// 			logger.Warnf("init MinioMetaBucket error %s: %s", minio.MinioMetaBucket, err)
+	// 		}
+	// 	}
+	// }
 
 	args := []string{"server", "--address", listenAddr, "--anonymous"}
 	if c.Bool("no-banner") {
