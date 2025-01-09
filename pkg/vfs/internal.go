@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,11 +43,21 @@ const (
 	controlInode    = minInternalNode + 2
 	StatsInode      = minInternalNode + 3
 	ConfigInode     = minInternalNode + 4
+	jfsBinInode     = minInternalNode + 5
 	trashInode      = meta.TrashInode
 )
 
 var controlMutex sync.Mutex
 var controlHandlers = make(map[uint32]uint64)
+
+// jfsBin is the running executable, shared by all .jfs handles via pread.
+var jfsBin = sync.OnceValues(func() (*os.File, error) {
+	p, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(p)
+})
 
 func (v *VFS) getControlHandle(pid uint32) uint64 {
 	controlMutex.Lock()
@@ -81,6 +92,7 @@ var internalNodes = []*internalNode{
 	{logInode, ".accesslog", &Attr{Mode: 0400}},
 	{StatsInode, ".stats", &Attr{Mode: 0444}},
 	{ConfigInode, ".config", &Attr{Mode: 0400}},
+	{jfsBinInode, ".jfs", &Attr{Mode: 0755}},
 	{trashInode, meta.TrashName, &Attr{Mode: 0555}},
 }
 
@@ -93,6 +105,16 @@ func init() {
 			v.attr.Typ = meta.TypeDirectory
 			v.attr.Nlink = 2
 		} else {
+			if v.inode == jfsBinInode {
+				if binPath, err := os.Executable(); err != nil {
+					logger.Warnf("Get jfs binary path: %s", err)
+				} else if finfo, err := os.Stat(binPath); err != nil {
+					logger.Errorf("Get jfs binary info %q: %s", binPath, err)
+				} else {
+					v.attr.Mode = uint16(finfo.Mode())
+					v.attr.Length = uint64(finfo.Size())
+				}
+			}
 			v.attr.Typ = meta.TypeFile
 			v.attr.Nlink = 1
 			v.attr.Uid = uid

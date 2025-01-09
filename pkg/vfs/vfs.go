@@ -19,6 +19,7 @@ package vfs
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"runtime"
@@ -738,6 +739,17 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 			n = readAccessLog(fh, buf)
 		} else {
 			defer func() { logit(ctx, "read", err, "(%d,%d,%d,%d): %d", ino, size, off, fh, n) }()
+			if ino == jfsBinInode {
+				f, e := jfsBin()
+				if e == nil {
+					n, e = f.ReadAt(buf, int64(off))
+				}
+				if e != nil && e != io.EOF {
+					logger.Warnf("read jfs binary: %s", e)
+					err = syscall.EIO
+				}
+				return
+			}
 			h.Lock()
 			defer h.Unlock()
 			if off < h.off {
