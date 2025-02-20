@@ -39,6 +39,8 @@ import (
 	"github.com/dustin/go-humanize"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
+	tikverr "github.com/tikv/client-go/v2/error"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -583,6 +585,9 @@ func (m *kvMeta) doInit(format *Format, force bool) error {
 			}
 		}
 		tx.set(m.fmtKey("setting"), data)
+		if m.Name() == "tikv" { // also add to a global volume index, so jcache can list all volumes
+			tx.kvtxn.(*prefixTxn).kvTxn.set([]byte("volume|"+format.UUID), []byte(format.Name))
+		}
 		if body == nil || m.client.name() == "memkv" {
 			attr.Mode = 0777
 			tx.set(m.inodeKey(RootInode), m.marshal(attr))
@@ -611,6 +616,18 @@ func (m *kvMeta) cacheACLs(ctx Context) error {
 }
 
 func (m *kvMeta) Reset() error {
+	if pclient, ok := m.client.(*prefixClient); ok && m.Name() == "tikv" {
+		err := pclient.tkvClient.txn(Background(), func(tx *kvTxn) error {
+			key := []byte("volume|" + m.getFormat().UUID)
+			tx.delete(key)
+			return nil
+		}, 0)
+		logLvl := logrus.InfoLevel
+		if err != nil {
+			logLvl = logrus.WarnLevel
+		}
+		logger.Logf(logLvl, "Delete volume record: %s, err: %v", "volume|"+m.getFormat().UUID, err)
+	}
 	return m.client.reset(nil)
 }
 

@@ -42,6 +42,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 )
@@ -798,6 +799,28 @@ func (m *baseMeta) NewSession(record bool) error {
 			return fmt.Errorf("create session: %s", err)
 		}
 		logger.Infof("%s session %d OK with version: %s", action, m.sid, version.Version())
+		if kvmeta, ok := m.en.(*kvMeta); ok && m.getFormat() != nil {
+			added := false
+			if pclient, ok := kvmeta.client.(*prefixClient); ok {
+				err := pclient.tkvClient.txn(Background(), func(tx *kvTxn) error {
+					key := []byte("volume|" + m.getFormat().UUID)
+					value := []byte(m.getFormat().Name)
+					if bytes.Compare(tx.get(key), value) != 0 {
+						tx.set(key, value)
+						added = true
+					}
+					return nil
+				}, 0)
+				logLvl := logrus.DebugLevel
+				if added {
+					logLvl = logrus.InfoLevel
+				}
+				if err != nil {
+					logLvl = logrus.WarnLevel
+				}
+				logger.Logf(logLvl, "Add volume record: %s -> %s, err: %v", "volume|"+m.getFormat().UUID, m.getFormat().Name, err)
+			}
+		}
 	}
 
 	m.loadQuotas()

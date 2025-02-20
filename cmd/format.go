@@ -442,6 +442,9 @@ func format(c *cli.Context) error {
 	if !validName.MatchString(name) {
 		logger.Fatalf("invalid name: %q, only alphabet, number and - are allowed, and the length should be 3 to 63 characters.", name)
 	}
+	if err := validateTikvVolumeName(c.Args().Get(0), name); err != nil {
+		logger.Fatal(err)
+	}
 	if v := c.String("compress"); compress.NewCompressor(v) == nil {
 		logger.Fatalf("Unsupported compress algorithm: %q", v)
 	}
@@ -619,5 +622,20 @@ func format(c *cli.Context) error {
 		logger.Fatalf("format: %s", err)
 	}
 	logger.Infof("Volume is formatted as %s", format)
+	return nil
+}
+
+func validateTikvVolumeName(metaURL, name string) error {
+	if !strings.HasPrefix(metaURL, "tikv://") {
+		return nil
+	}
+	u, err := url.Parse(metaURL)
+	if err != nil {
+		return fmt.Errorf("invalid TiKV metadata URL %q: %w", metaURL, err)
+	}
+	prefix := strings.TrimLeft(u.Path, "/")
+	if prefix != name {
+		return fmt.Errorf("TiKV metadata path %q must match volume name %q", prefix, name)
+	}
 	return nil
 }
