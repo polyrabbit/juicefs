@@ -19,6 +19,7 @@ package vfs
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -99,7 +101,9 @@ type sliceReader struct {
 	page       *chunk.Page
 	indx       uint32
 	currentPos uint32
+	created    time.Time
 	lastAccess time.Time
+	hit        bool
 	cond       *utils.Cond
 	next       *sliceReader
 	prev       **sliceReader
@@ -111,6 +115,9 @@ func (s *sliceReader) delay(delay time.Duration) {
 }
 
 func (s *sliceReader) done(err syscall.Errno, delay time.Duration) {
+	if DebugRA {
+		logger.Infof("[%p] block: %s done %s, err=%d, delay=%s, cost=%s", s.file, s.block, s.state, err, delay, time.Since(s.created))
+	}
 	f := s.file
 	switch s.state {
 	case BUSY:
@@ -272,13 +279,22 @@ func (s *sliceReader) delete() {
 	}
 	readBufferUsed.Add(-int64(cap(s.page.Data)))
 	s.page.Release()
+	if DebugRA && !s.hit {
+		logger.Warnf("[%p] slice %s is wasted, state=%s", s.file, s.block, s.state)
+	}
 }
 
 type session struct {
 	lastOffset uint64
+	lastEnd    uint64
 	total      uint64
+	count      uint64
 	readahead  uint64
 	atime      time.Time
+}
+
+func (s session) String() string {
+	return fmt.Sprintf("lastOffset=%d, lastEnd=%d, total=%d, count=%d, readahead=%d, atime=%s", s.lastOffset, s.lastEnd, s.total, s.count, s.readahead, s.atime.Format("15:04:05.000"))
 }
 
 type fileReader struct {
@@ -307,10 +323,11 @@ func (f *fileReader) GetLength() uint64 {
 }
 
 // protected by f
-func (f *fileReader) newSlice(block *frange) *sliceReader {
+func (f *fileReader) newSlice(block *frange) *sliceReader { // read at most one block
 	s := &sliceReader{}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.file = f
+	s.created = time.Now()
 	s.lastAccess = time.Now()
 	s.indx = uint32(block.off / meta.ChunkSize)
 	s.block = &frange{block.off, block.len} // random read
@@ -323,6 +340,9 @@ func (f *fileReader) newSlice(block *frange) *sliceReader {
 	}
 	block.off = s.block.end()
 	block.len -= s.block.len
+	if DebugRA {
+		logger.Infof("[%p] will read %s, remaining %s, f.length=%d", f, s.block, block, f.length)
+	}
 	s.page = chunk.NewOffPage(int(s.block.len))
 	s.cond = utils.NewCond(&f.Mutex)
 	s.prev = f.last
@@ -373,9 +393,15 @@ func (f *fileReader) guessSession(block *frange) int {
 	idx := -1
 	var closestOff uint64
 	for i, ses := range f.sessions {
-		if ses.lastOffset > closestOff && ses.lastOffset <= block.off && block.off <= ses.lastOffset+ses.readahead+f.r.blockSize {
+		// only increase seqdata when it is a continuous or limited out-of-order read
+		if ses.lastEnd > closestOff && ses.lastEnd <= block.off && block.off <= ses.lastEnd+block.len*2 {
 			idx = i
-			closestOff = ses.lastOffset
+			closestOff = ses.lastEnd
+			if DebugRA {
+				logger.Infof("[%p] seq #%d - block=%s, ses=%s, delta=%d", f, i, block, ses, int64(block.off-ses.lastEnd))
+			}
+		} else if DebugRA {
+			logger.Infof("[%p] non-seq #%d - block=%s, ses=%s, delta=%d", f, i, block, ses, int64(block.off-ses.lastEnd))
 		}
 	}
 	if idx == -1 {
@@ -384,36 +410,57 @@ func (f *fileReader) guessSession(block *frange) int {
 			if bt < f.r.blockSize {
 				bt = f.r.blockSize
 			}
-			min := ses.lastOffset - bt
-			if ses.lastOffset < bt {
+			min := ses.lastEnd - bt
+			if ses.lastEnd < bt {
 				min = 0
 			}
-			if min <= block.off && block.off < ses.lastOffset && (closestOff == 0 || ses.lastOffset < closestOff) {
+			if min <= block.off && block.off < ses.lastEnd && (closestOff == 0 || ses.lastEnd < closestOff) {
+				if DebugRA {
+					logger.Infof("[%p] candidate seq #%d - block=%s, min=%d, ses.lastEnd=%d, ses.readahead=%d, closestOff=%d", f, i, block, min, ses.lastEnd, ses.readahead, closestOff)
+				}
 				idx = i
-				closestOff = ses.lastOffset
+				closestOff = ses.lastEnd
 			}
 		}
 	}
-	if idx == -1 {
+	if idx == -1 { // clear session
 		for i, ses := range f.sessions {
 			if ses.total == 0 {
 				idx = i
 				break
 			}
-			if idx == -1 || ses.atime.Before(f.sessions[idx].atime) {
+			if idx == -1 || ses.readahead < f.sessions[idx].readahead || ses.atime.Before(f.sessions[idx].atime) {
 				idx = i
 			}
 		}
-		f.sessions[idx].lastOffset = block.off
+		if DebugRA {
+			logger.Infof("[%p] new session %d, block: %s, wasted: %s, overwritten sess: %s", f, idx, block, humanize.IBytes(uint64(max(int64(f.sessions[idx].readahead-f.sessions[idx].total), 0))), f.sessions[idx])
+		}
+		f.sessions[idx].lastOffset = 0
+		f.sessions[idx].lastEnd = 0
 		f.sessions[idx].total = block.len
+		f.sessions[idx].count = 1
 		f.sessions[idx].readahead = 0
 	} else {
-		if block.end() > f.sessions[idx].lastOffset {
-			f.sessions[idx].total += block.end() - f.sessions[idx].lastOffset
+		if block.end() > f.sessions[idx].lastEnd {
+			f.sessions[idx].total += block.end() - f.sessions[idx].lastEnd
+			f.sessions[idx].count += 1
+			if DebugRA {
+				logger.Infof("[%p] extend session %d, block: %s, sess: %s", f, idx, block, f.sessions[idx])
+			}
 		}
 	}
 	f.sessions[idx].atime = time.Now()
 	return idx
+}
+
+var raSeqThreshold uint64 = 1 << 20
+
+func init() {
+	if raThreshold := os.Getenv("JFS_RA_THRESHOLD"); raThreshold != "" {
+		raSeqThreshold = utils.ParseBytesStr("JFS_RA_THRESHOLD", raThreshold, 'M')
+		logger.Infof("Update JFS_RA_THRESHOLD to %s", humanize.IBytes(raSeqThreshold))
+	}
 }
 
 func (f *fileReader) checkReadahead(block *frange) int {
@@ -422,19 +469,52 @@ func (f *fileReader) checkReadahead(block *frange) int {
 	seqdata := ses.total
 	readahead := ses.readahead
 	used := uint64(readBufferUsed.Load())
-	if readahead == 0 && f.r.blockSize <= f.r.readAheadMax && (block.off == 0 || seqdata > block.len) { // begin with read-ahead turned on
+	// Read Amplification - https://bip.basemind.com/grafana/goto/oHj03kNHR?orgId=1
+	if DebugRA {
+		logger.Infof("[%p] choose session idx=%d, block=%s, lastEnd=%d, seqdata=%s, readahead=%s, used=%s", f, idx, block, ses.lastEnd, humanize.IBytes(seqdata), humanize.IBytes(readahead), humanize.IBytes(used))
+	}
+	// three cases to turn on readahead:
+	// 1. second IO when reading from beginning, donot "begin with read-ahead turned on" because many files(safetensors) have a short header, evey open will read the header, but not afterward.
+	//    1.1. we have distributed cache now, so it's OK to waste some bandwidth on readahead...
+	// 2. reading a small file from beginning
+	// 3. at least 8(1024/128) sequential reads happened
+	// if readahead == 0 && f.r.blockSize <= f.r.readAheadMax &&
+	// 	((ses.count == 2 && ses.lastOffset == 0) || //  second IO when reading from beginning
+	// 		(f.length != block.end() && f.length-block.end() < block.len) || // reading a small file from beginning, but not ended yet
+	// 		ses.count >= 8) { // at least 8(1024/128) sequential reads happened
+	// if readahead == 0 && f.r.blockSize <= f.r.readAheadMax && (seqdata > raSeqThreshold || (block.off == 0 && f.length <= 1<<20)) { // begin with read-ahead only for small files so we read a full block and cache accepts it
+	if readahead == 0 && f.r.blockSize <= f.r.readAheadMax && (block.off == 0 || seqdata > raSeqThreshold) { // begin with read-ahead turned on
 		ses.readahead = f.r.blockSize
-	} else if readahead < f.r.readAheadMax && seqdata >= readahead && f.r.readAheadTotal > used+readahead*4 {
-		ses.readahead *= 2
+		if DebugRA {
+			logger.Infof("[%p] init to %s, idx=%d, block is %s, seqdata=%s, seqIO=%d", f, humanize.IBytes(ses.readahead), idx, block, humanize.IBytes(seqdata), ses.count)
+		}
+	} else if readahead < f.r.readAheadMax && seqdata >= readahead && f.r.readAheadTotal > used+readahead*4 { // should not use more than 1/4 of total buffer
+		if ses.readahead*2 >= f.r.readAheadMax {
+			ses.readahead += f.r.blockSize // small increase to avoid too large readahead
+		} else {
+			ses.readahead *= 2
+		}
+		if DebugRA {
+			logger.Infof("[%p] double to %s, idx=%d, seqdata=%s, readahead=%s", f, humanize.IBytes(ses.readahead), idx, humanize.IBytes(seqdata), humanize.IBytes(readahead))
+		}
 	} else if readahead >= f.r.blockSize && (f.r.readAheadTotal < used+readahead/2 || seqdata < readahead/4) {
 		ses.readahead /= 2
+		if DebugRA {
+			logger.Infof("[%p] shrink to %s, idx=%d, seqdata=%s", f, humanize.IBytes(ses.readahead), idx, humanize.IBytes(seqdata))
+		}
+	} else if DebugRA {
+		logger.Infof("[%p] stable to %s, idx=%d, seqdata=%s", f, humanize.IBytes(ses.readahead), idx, humanize.IBytes(seqdata))
 	}
 	if ses.readahead >= f.r.blockSize {
-		ahead := frange{block.end(), ses.readahead}
+		ahead := frange{block.off, ses.readahead}
+		if DebugRA {
+			logger.Infof("[%p] request readahead for: %s", f, ahead.String())
+		}
 		f.readAhead(&ahead)
 	}
-	if block.end() > ses.lastOffset {
-		ses.lastOffset = block.end()
+	if block.end() > ses.lastEnd {
+		ses.lastOffset = block.off
+		ses.lastEnd = block.end()
 	}
 	return idx
 }
@@ -448,8 +528,8 @@ func (f *fileReader) need(block *frange) bool {
 		if bt < f.r.blockSize {
 			bt = f.r.blockSize
 		}
-		b := &frange{ses.lastOffset - bt, ses.readahead*2 + f.r.blockSize*2}
-		if ses.lastOffset < bt {
+		b := &frange{ses.lastEnd - bt, ses.readahead*2 + f.r.blockSize*2}
+		if ses.lastEnd < bt {
 			b.off = 0
 		}
 		if block.overlap(b) {
@@ -526,16 +606,25 @@ func (f *fileReader) splitRange(block *frange) []uint64 {
 }
 
 // protected by f
-func (f *fileReader) readAhead(block *frange) {
+func (f *fileReader) readAhead(block *frange) uint64 {
 	f.visit(func(r *sliceReader) bool {
 		if r.state.valid() && r.block.off <= block.off && r.block.end() > block.off {
 			if r.state == READY && block.len > f.r.blockSize && r.block.off == block.off && r.block.off%f.r.blockSize == 0 {
 				// next block is ready, reduce readahead by a block
-				block.len -= f.r.blockSize / 2
+				block.len -= f.r.blockSize
+				if DebugRA {
+					logger.Infof("[%p] reduce readahead length by %d, block: %s, r.block: %s, state: %s", f, f.r.blockSize, block, r.block, r.state)
+				}
 			}
 			if r.block.end() <= block.end() {
+				if DebugRA {
+					logger.Infof("[%p] cut readahead range to %s, visiting %s", f, &frange{r.block.end(), block.end() - r.block.end()}, r.block)
+				}
 				block.len = block.end() - r.block.end()
 			} else {
+				if DebugRA {
+					logger.Infof("[%p] block %s is already in %s, no need to readahead", f, block, r.block)
+				}
 				block.len = 0
 			}
 			block.off = r.block.end()
@@ -548,9 +637,10 @@ func (f *fileReader) readAhead(block *frange) {
 		}
 		f.newSlice(block)
 		if block.len > 0 {
-			f.readAhead(block)
+			return f.readAhead(block)
 		}
 	}
+	return block.off
 }
 
 type req struct {
@@ -568,8 +658,12 @@ func (f *fileReader) prepareRequests(ranges []uint64) []*req {
 			if !added && s.state.valid() && s.block.include(&b) {
 				s.refs++
 				s.lastAccess = time.Now()
+				s.hit = true
 				reqs = append(reqs, &req{frange{ranges[i] - s.block.off, b.len}, s})
 				added = true
+				if DebugRA {
+					logger.Infof("[%p] RA hit for: %s on %s, state: %s", f, b.String(), s.block, s.state)
+				}
 				return false
 			}
 			return true
@@ -579,6 +673,9 @@ func (f *fileReader) prepareRequests(ranges []uint64) []*req {
 				s := f.newSlice(&b)
 				s.refs++
 				reqs = append(reqs, &req{frange{0, s.block.len}, s})
+				if DebugRA {
+					logger.Infof("[%p] RA missed for: %s, state: %s", f, &frange{s.block.off, s.block.len}, s.state)
+				}
 			}
 		}
 	}
@@ -618,6 +715,7 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, 
 				req.len = f.length - s.block.off - req.off
 			}
 			n += copy(buf[n:], s.page.Data[req.off:req.end()])
+			s.hit = true
 		}
 	}
 	return n, 0
@@ -647,16 +745,23 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 	if block.end() > f.length {
 		block.len = f.length - block.off
 	}
+	if DebugRA {
+		logger.Infof("[%p] -------------------------------------- reading %d: %s", f, f.inode, block)
+	}
 
 	f.cleanupRequests(block)
-	var lastBS uint64 = 32 << 10
-	if block.off+lastBS > f.length {
-		lastblock := frange{f.length - lastBS, lastBS}
-		if f.length < lastBS {
-			lastblock = frange{0, f.length}
-		}
-		f.readAhead(&lastblock)
-	}
+	// var lastBS uint64 = 32 << 10 // too much readahead for small files
+	// if block.off+lastBS > f.length {
+	// 	lastblock := frange{f.length - lastBS, lastBS}
+	// 	if f.length < lastBS {
+	// 		lastblock = frange{0, f.length}
+	// 	}
+	// 	if DebugRA {
+	// 		logger.Infof("[%p] readahead by footer: %s", f, lastblock.String())
+	// 	}
+	// 	f.readAhead(&lastblock)
+	// }
+	f.checkReadahead(block)
 	ranges := f.splitRange(block)
 	reqs := f.prepareRequests(ranges)
 	defer func() {
@@ -668,7 +773,6 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 			}
 		}
 	}()
-	f.checkReadahead(block)
 	return f.waitForIO(ctx, reqs, buf)
 }
 
@@ -722,6 +826,9 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
 		readAheadMax:   uint64(readAheadMax),
 		maxRequests:    readAheadMax/conf.Chunk.BlockSize*readSessions + 1,
 		maxRetries:     uint32(conf.Meta.Retries),
+	}
+	if DebugRA {
+		logger.Infof("readAheadTotal=%s, readAheadMax=%s", humanize.IBytes(uint64(readAheadTotal)), humanize.IBytes(uint64(readAheadMax)))
 	}
 	go r.checkReadBuffer()
 	return r

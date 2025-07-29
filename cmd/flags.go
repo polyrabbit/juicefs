@@ -202,6 +202,7 @@ func dataCacheFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "max-readahead",
 			Usage: "max buffering for read ahead in MiB per read session",
+			Value: "160M", // 20 blocks, fuse takes 10ms to consume 8M data(128k IO size)
 		},
 		&cli.IntFlag{
 			Name:  "prefetch",
