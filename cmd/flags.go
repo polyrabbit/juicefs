@@ -393,6 +393,7 @@ func metaCacheFlags(defaultEntryCache float64) []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "negative-entry-cache",
+			Value: "180s", // if enabled, when `mkdir -p` on two nodes within `cache-timeout`, they will both return `File exists`, because kernel won't invalidate previous negative lookup
 			Usage: "cache timeout for negative entry lookups",
 		},
 		&cli.BoolFlag{

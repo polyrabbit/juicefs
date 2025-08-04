@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,8 +39,9 @@ var logger = utils.GetLogger("juicefs")
 
 type fileSystem struct {
 	fuse.RawFileSystem
-	conf *vfs.Config
-	v    *vfs.VFS
+	conf        *vfs.Config
+	v           *vfs.VFS
+	enoentStats *meta.SizedCache[string, *slidingStats]
 }
 
 func newFileSystem(conf *vfs.Config, v *vfs.VFS) *fileSystem {
@@ -47,6 +49,7 @@ func newFileSystem(conf *vfs.Config, v *vfs.VFS) *fileSystem {
 		RawFileSystem: fuse.NewDefaultRawFileSystem(),
 		conf:          conf,
 		v:             v,
+		enoentStats:   meta.NewSizedCache[string, *slidingStats](10000, time.Hour),
 	}
 }
 
@@ -84,15 +87,61 @@ func (fs *fileSystem) replyEntry(ctx *fuseContext, out *fuse.EntryOut, e *meta.E
 	return 0
 }
 
+type slidingStats struct {
+	mu        sync.Mutex
+	count     int
+	startTime time.Time
+	interval  time.Duration
+}
+
+func (s *slidingStats) inc() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if now.Sub(s.startTime) > s.interval {
+		s.count = 1
+		s.startTime = now
+		return
+	}
+	s.count++
+}
+
+func (s *slidingStats) avgRate() float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// not so smooth, but simpler
+	if time.Since(s.startTime) > s.interval {
+		return 0
+	}
+	return float64(s.count) / s.interval.Seconds()
+}
+
+// dangerous to enable neg-entry-cache easily, some program probes periodically to see if `.success` file exists.
+// 8 is chosen as we normally have 8 ranks/processes per GPU node
+var circuitBreakerThreshold float64 = 8
+
 func (fs *fileSystem) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name string, out *fuse.EntryOut) (status fuse.Status) {
 	ctx := fs.newContext(cancel, header)
 	defer releaseContext(ctx)
 	entry, err := fs.v.Lookup(ctx, Ino(header.NodeId), name)
 	if err != 0 {
 		if fs.conf.NegEntryTimeout != 0 && err == syscall.ENOENT {
-			out.NodeId = 0 // zero nodeid is same as ENOENT, but with valid timeout
-			out.SetEntryTimeout(fs.conf.NegEntryTimeout)
-			return 0
+			key := fmt.Sprintf("%d/%s", header.NodeId, name)
+			stats := fs.enoentStats.GetOrInsertBy(key, func() *slidingStats {
+				return &slidingStats{
+					interval: 10 * time.Second, // When writing ckpts, user may have many concurrent probes, but it shouldn't last long. So a shorter interval is too sensitive.
+				}
+			})
+			stats.inc()
+			if stats.avgRate() > circuitBreakerThreshold {
+				out.NodeId = 0 // zero nodeid is same as ENOENT, but with valid timeout
+				out.SetEntryTimeout(fs.conf.NegEntryTimeout)
+				if stats.avgRate() > circuitBreakerThreshold {
+					logger.Warnf("Negative entry cache is enabled on %q for %s, last rate %.2f over %s", key, fs.conf.NegEntryTimeout, stats.avgRate(), stats.interval)
+				}
+				return 0
+			}
 		}
 		return fuse.Status(err)
 	}
