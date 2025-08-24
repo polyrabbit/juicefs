@@ -23,6 +23,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 )
 
 type Ino = meta.Ino
@@ -174,8 +176,6 @@ var (
 )
 
 func (v *VFS) Lookup(ctx Context, parent Ino, name string) (entry *meta.Entry, err syscall.Errno) {
-	var inode Ino
-	var attr = &Attr{}
 	if parent == rootID || name == internalNodes[0].name { // 0 is the control file
 		n := getInternalNodeByName(name)
 		if n != nil {
@@ -196,9 +196,20 @@ func (v *VFS) Lookup(ctx Context, parent Ino, name string) (entry *meta.Entry, e
 		err = syscall.ENAMETOOLONG
 		return
 	}
-	err = v.Meta.Lookup(ctx, parent, name, &inode, attr, true)
-	if err == 0 {
-		entry = &meta.Entry{Inode: inode, Attr: attr}
+	key := fmt.Sprintf("%d:%s", parent, name)
+	result, sferr, _ := v.lookupGroup.Do(key, func() (interface{}, error) {
+		var inode Ino
+		var attr Attr
+		eno := v.Meta.Lookup(ctx, parent, name, &inode, &attr, true)
+		if eno == 0 {
+			return &meta.Entry{Inode: inode, Attr: &attr}, nil
+		}
+		return nil, eno
+	})
+	if sferr != nil {
+		err = sferr.(syscall.Errno)
+	} else {
+		entry = result.(*meta.Entry)
 	}
 	return
 }
@@ -210,10 +221,15 @@ func (v *VFS) GetAttr(ctx Context, ino Ino, opened uint8) (entry *meta.Entry, er
 		return
 	}
 	defer func() { logit(ctx, "getattr", err, "(%d):%s", ino, (*Entry)(entry)) }()
-	var attr = &Attr{}
-	err = v.Meta.GetAttr(ctx, ino, attr)
+
+	result, sferr, _ := v.getAttrGroup.Do(strconv.Itoa(int(ino)), func() (interface{}, error) {
+		var attr Attr
+		eno := v.Meta.GetAttr(ctx, ino, &attr)
+		return &attr, eno
+	})
+	err = sferr.(syscall.Errno)
 	if err == 0 {
-		entry = &meta.Entry{Inode: ino, Attr: attr}
+		entry = &meta.Entry{Inode: ino, Attr: result.(*Attr)}
 	}
 	return
 }
@@ -1238,6 +1254,9 @@ type VFS struct {
 
 	modM       sync.Mutex
 	modifiedAt map[Ino]time.Time
+
+	getAttrGroup singleflight.Group
+	lookupGroup  singleflight.Group
 
 	registry *prometheus.Registry
 }
