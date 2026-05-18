@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func createSummaryTestTree(t *testing.T, m Meta, parent Ino, dirs, filesPerDir int) {
@@ -102,9 +104,13 @@ func TestCleanupTrashBeforeReturnsEINTRWhenContextAlreadyCanceled(t *testing.T) 
 
 	ctx := NewContext(1, 0, []uint32{0})
 	ctx.Cancel()
+	bm.trashOverdueG.Set(42)
 	st := bm.CleanupTrashBefore(ctx, time.Now(), nil, nil)
 	if st != syscall.EINTR && st != 0 {
 		t.Fatalf("expected EINTR or 0 for empty trash fast path, got %s", st)
+	}
+	if overdue := testutil.ToFloat64(bm.trashOverdueG); overdue != 0 {
+		t.Fatalf("expected trash overdue gauge to reset, got %v", overdue)
 	}
 }
 

@@ -326,8 +326,12 @@ type baseMeta struct {
 	prefetchMu       sync.Mutex
 	prefetchedInodes freeID
 
-	usedSpaceG   prometheus.Gauge
-	usedInodesG  prometheus.Gauge
+	fillAttrThrottle prometheus.Counter
+
+	usedSpaceG    prometheus.Gauge
+	usedInodesG   prometheus.Gauge
+	trashOverdueG prometheus.Gauge
+
 	totalSpaceG  prometheus.Gauge
 	totalInodesG prometheus.Gauge
 	txDist       *prometheus.HistogramVec
@@ -414,6 +418,11 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 			Help:    "Operation latency distributions.",
 			Buckets: prometheus.ExponentialBuckets(0.0001, 1.5, 30),
 		}, []string{"method"}),
+
+		trashOverdueG: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "trash_cleanup_overdue_seconds",
+			Help: "Seconds since the oldest trash entry expired, or 0 if none are overdue.",
+		}),
 
 		// Subdir info metric
 		subdirInfoG: prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -561,6 +570,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 		subdir = ""
 	}
 	m.subdirInfoG.WithLabelValues(subdir).Set(1)
+	reg.MustRegister(m.trashOverdueG)
 
 	go func() {
 		for {
@@ -3069,6 +3079,7 @@ func (m *baseMeta) cleanupTrash(ctx Context) {
 			return
 		case <-time.After(utils.JitterIt(time.Hour)):
 		}
+		m.trashOverdueG.Set(0) // cleanup to not expose stale overdue metrics
 		if st := m.en.doGetAttr(ctx, TrashInode, nil); st != 0 {
 			if st != syscall.ENOENT {
 				logger.Warnf("getattr inode %d: %s", TrashInode, st)
@@ -3148,6 +3159,7 @@ func (m *baseMeta) CleanupDetachedNodesBefore(ctx Context, edge time.Time, incre
 
 func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress func(int), stats *CleanupTrashStats) syscall.Errno {
 	logger.Debugf("cleanup trash: started")
+	m.trashOverdueG.Set(0)
 	now := time.Now()
 	var st syscall.Errno
 	var entries []*Entry
@@ -3191,6 +3203,7 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 	}
 
 	concurrent := make(chan int, backgroundDeleteThreads)
+	var rmdirFailed bool
 	for len(entries) > 0 {
 		if ctx.Canceled() {
 			return errno(ctx.Err())
@@ -3203,8 +3216,12 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 			continue
 		}
 		if !ts.Before(edge) {
+			if !rmdirFailed {
+				m.trashOverdueG.Set(0)
+			}
 			break
 		}
+		m.trashOverdueG.Set(edge.Sub(ts).Seconds()) // entries are sorted ascendingly
 		if st = m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
 			if st != syscall.ETIMEDOUT && st != syscall.EINTR {
 				logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
@@ -3213,8 +3230,12 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 			entries = entries[1:]
 			if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
 				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
+				rmdirFailed = true
 			}
 		}
+	}
+	if len(entries) == 0 && !rmdirFailed {
+		m.trashOverdueG.Set(0)
 	}
 	return 0
 }
