@@ -299,6 +299,8 @@ type baseMeta struct {
 	sessCtx Context
 	sessWG  sync.WaitGroup
 
+	atime *atimeUpdateQueue
+
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
 
@@ -384,6 +386,7 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		dirQuotas:   make(map[uint64]*Quota),
 		userQuotas:  make(map[uint64]*Quota),
 		groupQuotas: make(map[uint64]*Quota),
+		atime:       newAtimeUpdateQueue(),
 		msgCallbacks: &msgCallbacks{
 			callbacks: make(map[uint32]MsgCallback),
 		},
@@ -825,10 +828,11 @@ func (m *baseMeta) NewSession(record bool) error {
 
 	m.loadQuotas()
 
-	m.sessWG.Add(3)
+	m.sessWG.Add(4)
 	go m.flushStats(ctx)
 	go m.flushDirStat(ctx)
 	go m.flushQuotas(ctx)
+	go m.atime.flush(ctx, m)
 	m.startDeleteSliceTasks() // start MaxDeletes tasks
 
 	if !m.conf.NoBGJob {
@@ -1763,7 +1767,7 @@ func (m *baseMeta) Link(ctx Context, inode, parent Ino, name string, attr *Attr)
 }
 
 func (m *baseMeta) ReadLink(ctx Context, inode Ino, path *[]byte) syscall.Errno {
-	noatime := m.conf.AtimeMode == NoAtime || m.conf.ReadOnly
+	noatime := true // m.conf.AtimeMode == NoAtime || m.conf.ReadOnly
 	if target, ok := m.symlinks.Load(inode); ok {
 		if noatime {
 			*path = target.([]byte)
@@ -2044,12 +2048,7 @@ func (m *baseMeta) touchAtime(ctx Context, inode Ino, attr *Attr) {
 		return
 	}
 
-	updated, err := m.en.doTouchAtime(ctx, inode, attr, now)
-	if updated {
-		m.of.Update(inode, attr)
-	} else if err != nil {
-		logger.Warnf("Update atime of inode %d: %s", inode, err)
-	}
+	m.atime.enqueue(pendingAtimeUpdate{inode: inode, attr: *attr, ts: now})
 }
 
 func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st syscall.Errno) {
