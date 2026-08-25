@@ -1745,6 +1745,9 @@ func (m *kvMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 		maxOps = 128
 	}
 	batchNum := maxOps / 6
+	if m.Name() == "tikv" {
+		batchNum = 512 // by benchmark
+	}
 
 	type entryInfo struct {
 		name      string

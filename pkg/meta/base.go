@@ -3225,39 +3225,57 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 	}
 
 	concurrent := make(chan int, backgroundDeleteThreads)
-	var rmdirFailed bool
-	for len(entries) > 0 {
-		if ctx.Canceled() {
-			return errno(ctx.Err())
-		}
-		e := entries[0]
+	overdue := make([]*Entry, 0, len(entries))
+	for _, e := range entries {
 		ts, err := time.Parse("2006-01-02-15", string(e.Name))
 		if err != nil {
 			logger.Warnf("bad entry as a subTrash: %s", e.Name)
-			entries = entries[1:]
 			continue
 		}
 		if !ts.Before(edge) {
-			if !rmdirFailed {
-				m.trashOverdueG.Set(0)
-			}
-			break
+			break // entries are sorted ascendingly
 		}
-		m.trashOverdueG.Set(edge.Sub(ts).Seconds()) // entries are sorted ascendingly
-		if st = m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
-			if st != syscall.ETIMEDOUT && st != syscall.EINTR {
-				logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
-			}
-		} else {
-			entries = entries[1:]
-			if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
-				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
-				rmdirFailed = true
+		overdue = append(overdue, e)
+	}
+
+	// the oldest subTrash not removed yet tells how overdue the cleanup is
+	updateOverdue := func() {
+		m.trashOverdueG.Set(0)
+		for _, e := range overdue {
+			if e != nil {
+				ts, _ := time.Parse("2006-01-02-15", string(e.Name))
+				m.trashOverdueG.Set(edge.Sub(ts).Seconds())
+				break
 			}
 		}
 	}
-	if len(entries) == 0 && !rmdirFailed {
-		m.trashOverdueG.Set(0)
+	updateOverdue()
+	defer updateOverdue()
+
+	// subTrash dirs have distinct parents, so they can be emptied in parallel
+	var eg errgroup.Group
+	eg.SetLimit(backgroundDeleteThreads) // more lag, more concurrency
+	for i, e := range overdue {
+		if ctx.Canceled() {
+			break
+		}
+		eg.Go(func() error {
+			if st := m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
+				if st != syscall.ETIMEDOUT && st != syscall.EINTR {
+					logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
+				}
+			} else if st := m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
+				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
+			} else {
+				overdue[i] = nil // removed, no longer overdue
+			}
+			return nil // failures are retried by the next round
+		})
+	}
+	_ = eg.Wait()
+
+	if ctx.Canceled() {
+		return errno(ctx.Err())
 	}
 	return 0
 }

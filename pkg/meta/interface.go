@@ -121,7 +121,7 @@ const TrashInode Ino = 0x7FFFFFFF10000000 // larger than vfs.minInternalNode
 
 const RmrDefaultThreads = 50
 
-const backgroundDeleteThreads = 10
+const backgroundDeleteThreads = 100
 
 func (i Ino) String() string {
 	return strconv.FormatUint(uint64(i), 10)
