@@ -336,6 +336,7 @@ type chunkSlice struct {
 type chunkObj struct {
 	ChunkIndex     uint64
 	Key            string
+	Peer           string
 	Size, Off, Len uint32
 }
 
@@ -515,7 +516,11 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 							info.Chunks = append(info.Chunks, &chunkSlice{indx, c})
 						} else {
 							for _, o := range CalcObjects(v.Conf.Format, c.Id, c.Size, c.Off, c.Len) {
-								info.Objects = append(info.Objects, &chunkObj{indx, o.Key, o.Size, o.Off, o.Len})
+								peer := "-"
+								if provider := v.Meta.GetRemoteCacheProvider(); provider != nil {
+									peer = provider.Locate(strings.TrimPrefix(o.Key, v.Conf.Format.Name+"/"))
+								}
+								info.Objects = append(info.Objects, &chunkObj{indx, o.Key, peer, o.Size, o.Off, o.Len})
 							}
 						}
 					}

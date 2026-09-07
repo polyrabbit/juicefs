@@ -48,6 +48,16 @@ type openfiles struct {
 	files     map[Ino]*openFile
 	stop      chan struct{}
 	closeOnce sync.Once
+
+	// Add them here because they are less likely to be updated by upstream
+	inodeProvider    *SizedCache[Ino, cacheProvider]
+	inodeNoProvider  *SizedCache[Ino, struct{}]
+	updatingCacheTag *SizedCache[Ino, struct{}]
+	cacheHostCh      chan Ino
+	sidAddrCache     *SizedCache[uint64, string]
+	sidAliveCache    *SizedCache[uint64, struct{}]
+	sidBlocklist     *SizedCache[uint64, struct{}]
+	providing        *SizedCache[Ino, struct{}]
 }
 
 func newOpenFiles(expire time.Duration, limit uint64) *openfiles {
@@ -56,6 +66,15 @@ func newOpenFiles(expire time.Duration, limit uint64) *openfiles {
 		limit:  limit,
 		files:  make(map[Ino]*openFile),
 		stop:   make(chan struct{}),
+
+		inodeProvider:    NewSizedCache[Ino, cacheProvider](10000000, 24*time.Hour), // warmup --check may check lots of files
+		inodeNoProvider:  NewSizedCache[Ino, struct{}](1000000, 10*time.Second),     // cache negative lookups. This duration can accelerate consecutive negative lookups for large files, while also maintaining sufficient sensitivity to newly available providers. For example, after someone performs a warmup, it allows another node to quickly detect the warmup node through `warmup --check`.
+		updatingCacheTag: NewSizedCache[Ino, struct{}](100000, 10*time.Hour),        // check liveness of provider hourly, as delay delete of mount pod is set to 1 hour
+		cacheHostCh:      make(chan Ino, 100000),
+		sidAddrCache:     NewSizedCache[uint64, string](10000, 24*time.Hour),
+		sidAliveCache:    NewSizedCache[uint64, struct{}](10000, 12*time.Second), // session heartbeat
+		sidBlocklist:     NewSizedCache[uint64, struct{}](10000, 24*time.Hour),
+		providing:        NewSizedCache[Ino, struct{}](1000000, 24*time.Hour),
 	}
 	go of.cleanup()
 	return of

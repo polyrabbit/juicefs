@@ -120,24 +120,38 @@ func (c *memcache) remove(key string, staging bool) {
 	}
 }
 
-func (c *memcache) load(key string) (ReadCloser, error) {
+func (c *memcache) load(key string, opts ...LoadOpt) (ReadCloser, error) {
+	options := &loadOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
 	c.Lock()
 	defer c.Unlock()
 	if item, ok := c.pages[key]; ok {
 		c.pages[key] = memItem{time.Now(), item.page}
+		if options.cacheRoot != nil {
+			*options.cacheRoot = "memory"
+		}
 		return NewPageReader(item.page), nil
 	}
 	return nil, errNotCached
 }
 
-func (c *memcache) exist(key string) (string, bool) {
+func (c *memcache) exist(key string, opts ...LoadOpt) (string, bool) {
 	if !c.enabled() {
 		return "", false
+	}
+	options := &loadOptions{}
+	for _, opt := range opts {
+		opt(options)
 	}
 	c.Lock()
 	defer c.Unlock()
 	if item, ok := c.pages[key]; ok {
 		c.pages[key] = memItem{time.Now(), item.page}
+		if options.cacheRoot != nil {
+			*options.cacheRoot = "memory"
+		}
 		return "memory", true
 	}
 	return "", false

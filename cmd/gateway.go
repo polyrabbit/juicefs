@@ -269,13 +269,19 @@ func initForSvc(c *cli.Context, mp string, svcType, metaUrl, listenAddr string) 
 	logger.Infof("Data use %s", blob)
 
 	chunkConf := getChunkConf(c, format)
-	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
-	registerMetaMsg(metaCli, store, chunkConf)
-
 	err = metaCli.NewSession(true)
 	if err != nil {
 		logger.Fatalf("new session: %s", err)
 	}
+	if metaCli.GetRemoteCacheProvider() != nil {
+		chunkConf.RemoteProvider = metaCli.GetRemoteCacheProvider()
+	}
+	if chunkConf.PeerCache && chunkConf.RemoteProvider == nil {
+		chunkConf.CacheProvider = metaCli
+	}
+	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	registerMetaMsg(metaCli, store, chunkConf)
+
 	metaCli.OnReload(func(fmt *meta.Format) {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
@@ -309,4 +315,91 @@ func initForSvc(c *cli.Context, mp string, svcType, metaUrl, listenAddr string) 
 	jfs.InitMetrics(registerer)
 
 	return vfsConf, jfs
+}
+
+func (t *tenantGateway) initJfs(c *cli.Context, mp string, fsName, listenAddr string) (*vfs.Config, *fs.FileSystem, prometheus.Gatherer, error) {
+	metaUrl := getMetaURL(fsName)
+	metaConf := getMetaConf(c, mp, c.Bool("read-only"))
+	metaCli := meta.NewClient(metaUrl, metaConf)
+	if metaCli == nil { // Donot crash
+		return nil, nil, nil, fmt.Errorf("unable to get meta client")
+	}
+	if c.Bool("background") {
+		if err := makeDaemonForSvc(c, metaCli, metaUrl, listenAddr); err != nil {
+			return nil, nil, nil, fmt.Errorf("make daemon: %w", err)
+		}
+	}
+
+	format, err := metaCli.Load(true)
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "database is not formatted") {
+			return nil, nil, nil, minio.BucketNotFound{Bucket: fsName} // TODO: loop through all meta urls
+		}
+		return nil, nil, nil, fmt.Errorf("load setting: %w", err)
+	}
+	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir); st != 0 {
+		return nil, nil, nil, fmt.Errorf("chroot to %s: %s", metaConf.Subdir, st)
+	}
+	registerer, registry := wrapRegister(c, mp, format.Name)
+	metaCli.InitMetrics(registerer)
+	vfs.InitMetrics(registerer)
+	metric.UpdateMetrics(registerer)
+
+	blob, err := NewReloadableStorage(format, metaCli, updateFormat(c))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("object storage: %w", err)
+	}
+	logger.Infof("Data use %s", blob)
+
+	chunkConf := getChunkConf(c, format)
+	err = metaCli.NewSession(true)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("new session: %w", err)
+	}
+	if metaCli.GetRemoteCacheProvider() != nil {
+		chunkConf.RemoteProvider = metaCli.GetRemoteCacheProvider()
+	}
+	if chunkConf.PeerCache && chunkConf.RemoteProvider == nil {
+		chunkConf.CacheProvider = metaCli
+	}
+	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	registerMetaMsg(metaCli, store, chunkConf)
+
+	metaCli.OnReload(func(fmt *meta.Format) {
+		updateFormat(c)(fmt)
+		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+	})
+
+	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
+	vfsConf.AccessLog = c.String("access-log")
+	vfsConf.AttrTimeout = utils.Duration(c.String("attr-cache"))
+	vfsConf.EntryTimeout = utils.Duration(c.String("entry-cache"))
+	vfsConf.DirEntryTimeout = utils.Duration(c.String("dir-entry-cache"))
+
+	if !metaConf.ReadOnly && !metaConf.NoBGJob && vfsConf.BackupMeta > 0 {
+		registerer.MustRegister(vfs.LastBackupTimeG)
+		registerer.MustRegister(vfs.LastBackupDurationG)
+		go vfs.Backup(metaCli, blob, vfsConf.BackupMeta, vfsConf.BackupSkipTrash)
+	} else {
+		logger.Warnf("Metadata backup is disabled")
+	}
+
+	// initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
+	jfs, err := fs.NewFileSystem(vfsConf, metaCli, store, nil)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("initialize: %w", err)
+	}
+	jfs.InitMetrics(registerer)
+	return vfsConf, jfs, registry, nil
+}
+
+func (t *tenantGateway) Gather() ([]*dto.MetricFamily, error) {
+	var gatherers prometheus.Gatherers
+	t.jfsGateways.Range(func(fsName string, fs *wrappedGateway) bool {
+		if fs.gatherer != nil {
+			gatherers = append(gatherers, fs.gatherer)
+		}
+		return true
+	})
+	return gatherers.Gather()
 }

@@ -337,9 +337,13 @@ type baseMeta struct {
 
 	totalSpaceG  prometheus.Gauge
 	totalInodesG prometheus.Gauge
+	publishDrops prometheus.Counter
+	publishBatch prometheus.Histogram
 	txDist       *prometheus.HistogramVec
 	txRestart    *prometheus.CounterVec
 	opDist       *prometheus.HistogramVec
+
+	remoteProvider *RemoteCacheProvider
 
 	// Subdir info metric
 	subdirInfoG *prometheus.GaugeVec
@@ -552,6 +556,13 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(m.usedInodesG)
 	reg.MustRegister(m.totalSpaceG)
 	reg.MustRegister(m.totalInodesG)
+
+	if m.remoteProvider != nil {
+		_ = reg.Register(m.remoteProvider.providersG)
+	}
+	reg.MustRegister(m.publishDrops)
+	reg.MustRegister(m.publishBatch)
+
 	reg.MustRegister(m.dirQuotaMaxSpaceG)
 	reg.MustRegister(m.dirQuotaMaxInodesG)
 	reg.MustRegister(m.dirQuotaUsedSpaceG)
@@ -733,6 +744,8 @@ func (m *baseMeta) Load(checkVersion bool) (*Format, error) {
 	return format, nil
 }
 
+var CachePort string // dirty but simple
+
 func (m *baseMeta) newSessionInfo() []byte {
 	host, err := os.Hostname()
 	if err != nil {
@@ -754,6 +767,7 @@ func (m *baseMeta) newSessionInfo() []byte {
 		Version:    version.Version(),
 		HostName:   host,
 		IPAddrs:    addrs,
+		CachePort:  CachePort,
 		MountPoint: m.conf.MountPoint,
 		MountTime:  time.Now(),
 		ProcessID:  os.Getpid(),
@@ -779,6 +793,12 @@ func (m *baseMeta) NewSession(record bool) error {
 
 	if err := m.en.cacheACLs(ctx); err != nil {
 		return err
+	}
+
+	if kvmeta, ok := m.en.(*kvMeta); ok && m.conf.RemoteCache != "" { // init before read-only check
+		if remoteP := newRemoteCacheProvider(ctx, kvmeta, m.conf.RemoteCache); remoteP != nil {
+			m.remoteProvider = remoteP
+		}
 	}
 
 	if m.conf.ReadOnly {
@@ -847,6 +867,10 @@ func (m *baseMeta) NewSession(record bool) error {
 		}
 	}
 	return nil
+}
+
+func (m *baseMeta) GetRemoteCacheProvider() *RemoteCacheProvider {
+	return m.remoteProvider
 }
 
 const (
@@ -998,6 +1022,21 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 }
 
 func (m *baseMeta) CloseSession() error {
+	if kv, ok := m.en.(*kvMeta); ok && m.sid > 0 {
+		m.sessWG.Add(1)
+		go func() {
+			defer m.sessWG.Done()
+			if m.of.providing.Size() == 0 {
+				return
+			}
+			providings := make([]Ino, 0, m.of.providing.Size())
+			m.of.providing.Visit(func(ino Ino, s struct{}) bool {
+				providings = append(providings, ino)
+				return true
+			})
+			kv.offlineCacheProvider(providings...)
+		}()
+	}
 	m.FlushSession()
 	m.sesMu.Lock()
 	m.umounting = true

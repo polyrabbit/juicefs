@@ -154,7 +154,12 @@ func (h *handle) Close() {
 		h.reader = nil
 	}
 	if h.writer != nil {
-		_ = h.writer.Close(meta.Background())
+		err := h.writer.Close(meta.Background())
+		if err == 0 && h.writer.GetLength() > 0 {
+			if fw, ok := h.writer.(*fileWriter); ok && fw.w.conf.Chunk.CacheProvider != nil {
+				fw.w.m.PublishProvider(h.inode)
+			}
+		}
 		h.writer = nil
 	}
 }

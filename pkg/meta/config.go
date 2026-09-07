@@ -48,6 +48,7 @@ type Config struct {
 	MountPoint         string
 	Subdir             string
 	AtimeMode          string
+	RemoteCache        string
 	DirStatFlushPeriod time.Duration
 	SkipDirMtime       time.Duration
 	Sid                uint64

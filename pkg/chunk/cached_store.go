@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/compress"
+	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
@@ -41,9 +42,7 @@ const chunkSize = 1 << 26 // 64M
 const pageSize = 1 << 16  // 64K
 const SlowRequest = time.Second * time.Duration(10)
 
-var (
-	logger = utils.GetLogger("juicefs")
-)
+var logger = utils.GetLogger("juicefs")
 
 type pendingItem struct {
 	key       string
@@ -127,24 +126,67 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		return got, nil
 	}
 
+	lastChunk := ctx.Value(meta.CtxKey("lastChunk"))
+	inode := ctx.Value(meta.CtxKey("inode"))
+	source := sourceLocal
+	defer func() {
+		if lastChunk != nil && inode != nil && err == nil && s.store.conf.CacheProvider != nil &&
+			((s.store.conf.CacheDir != "memory" && !strings.HasPrefix(s.store.conf.CacheDir, "/var/jfsCache")) || s.store.conf.SharedCache != "") && // not a provider if I have only memory cache or SATA cache(perf reason)
+			boff == 0 && len(p) == blockSize && // publish cache when reading to the end, not on close, because some users never close file for read
+			source <= sourceGPFS {
+			logger.Debugf("Publich as provider of %d", inode)
+			s.store.conf.CacheProvider.PublishProvider(inode.(meta.Ino))
+		}
+	}()
+
 	key := s.key(indx)
+	inCache := false
 	if s.store.conf.CacheEnabled() {
+		cacheRoot := "unknown"
 		start := time.Now()
-		r, err := s.store.bcache.load(key)
+		var readers *atomic.Int64
+		loadOpts := []LoadOpt{WithCacheRoot(&cacheRoot), WithCacheSource(&source), WithCacheReaders(&readers), WithLength(len(p)), WithOffset(boff)}
+		if inode != nil {
+			loadOpts = append(loadOpts, WithInode(inode.(meta.Ino)))
+		}
+		r, err := s.store.bcache.load(key, loadOpts...)
 		if err == nil {
+			openEnd := time.Now()
+			inCache = true
+			readers.Add(1)
 			n, err = r.ReadAt(p, int64(boff))
+			readers.Add(-1)
+			readEnd := time.Now()
 			if !s.store.conf.OSCache {
 				dropOSCache(r)
 			}
 			_ = r.Close()
+			if time.Since(start) > cacheReadTimeo {
+				logger.Warnf("Slow request reading cache %s, inode: %d, cache-dir: %s, off: %d, n: %d, total: %s open: %s read: %s", key, inode, cacheRoot, boff, n, time.Since(start), openEnd.Sub(start), readEnd.Sub(openEnd))
+			}
 			if err == nil {
-				s.store.cacheHits.Add(1)
-				s.store.cacheHitBytes.Add(float64(n))
-				s.store.cacheReadHist.Observe(time.Since(start).Seconds())
+				brange := "partial"
+				if boff == 0 && len(p) == blockSize {
+					brange = "full"
+				}
+				if uc, ok := s.store.bcache.(*UnionCache); ok {
+					if boff == 0 && len(p) == blockSize { // only write **FULL** block back to local cache
+						uc.cacheBelow(key, page, source)
+					}
+					uc.touchAbove(key, source)
+				}
+				s.store.cacheHits.WithLabelValues(cacheRoot).Add(1)
+				s.store.cacheHitBytes.WithLabelValues(cacheRoot).Add(float64(n))
+				s.store.cacheReadHist.WithLabelValues(cacheRoot, brange).Observe(time.Since(start).Seconds())
 				return n, nil
 			}
-			logger.Warnf("remove partial cached block %s: %d %s", key, n, err)
-			s.store.bcache.remove(key, false)
+			if source == sourceLocal || source == sourceGPFS {
+				logger.Warnf("remove partial cached block %s: %d %s", key, n, err)
+				s.store.bcache.remove(key, false)
+			}
+			if err != errNotCached && !os.IsNotExist(err) {
+				logger.Warnf("Read cache %s(off=%d, n=%d) from %s: %s", key, boff, len(p), cacheRoot, err)
+			}
 		}
 	}
 
@@ -166,7 +208,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		} else {
 			tmp.Acquire()
 		}
-		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
+		err = s.store.load(ctx, key, tmp, !inCache && s.store.shouldCache(blockSize), false)
 		return tmp, err
 	})
 	defer block.Release()
@@ -368,6 +410,11 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 	if sync && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
 		// block will be freed after written into disk
 		store.bcache.cache(key, block, false, false)
+	} else { // cache all
+		if uc, ok := store.bcache.(*UnionCache); ok && len(uc.shared) != 0 {
+			// they will be cleaned at last, so don't bother to cache more, should benefit read-after-write cases
+			uc.local.cache(key, block, false, false)
+		}
 	}
 	n, err := store.compressor.Compress(buf.Data, block.Data)
 	block.Release()
@@ -421,7 +468,9 @@ func (s *wSlice) upload(indx int) {
 			panic(fmt.Sprintf("block length does not match: %v != %v", off, blen))
 		}
 		ctx := context.WithValue(context.Background(), object.TierKey{}, s.tierID)
-		if s.writeback && blen < s.store.conf.WritebackThresholdSize {
+		if s.store.tooManyPending() {
+			s.store.stageBlockErrors.WithLabelValues("too_many_pending").Add(1)
+		} else if s.writeback && blen < s.store.conf.WritebackThresholdSize {
 			block.Acquire()
 			const (
 				stagePending int32 = iota
@@ -433,6 +482,13 @@ func (s *wSlice) upload(indx int) {
 			stageState.Store(stagePending)
 			err := utils.WithTimeout(context.TODO(), func(context.Context) (err error) { // In case it hangs for more than 5 minutes(see fileWriter.flush), fallback to uploading directly to avoid `EIO`
 				defer block.Release()
+
+				// Keep a local copy for read-after-write when staging to shared cache; upload() may be deferred.
+				// Reuse `block` here because UnionCache.stage only has []byte and would need to copy it into a Page otherwise.
+				if uc, ok := s.store.bcache.(*UnionCache); ok && len(uc.shared) != 0 {
+					uc.local.cache(key, block, false, false)
+				}
+
 				var stageErr error
 				stagingPath, stageErr = s.store.bcache.stage(key, block.Data, s.tierID)
 				if stageErr == nil && !stageState.CompareAndSwap(stagePending, stageSucceeded) {
@@ -445,7 +501,7 @@ func (s *wSlice) upload(indx int) {
 					_ = s.store.bcache.removeStage(key)
 				}
 				s.store.stageBlockErrors.WithLabelValues(utils.RootError(err).Error()).Add(1)
-				if !errors.Is(err, errStageConcurrency) && !errors.Is(err, errStageTooSmall) && !errors.Is(err, remoteStageErr) {
+				if !errors.Is(err, errStageConcurrency) && !errors.Is(err, errStageTooSmall) && !errors.Is(err, remoteStageErr) && !errors.Is(err, errStageUnsupported) {
 					logger.Warnf("write %s to disk: %s, upload it directly", key, err)
 				}
 			} else {
@@ -536,6 +592,11 @@ func (s *wSlice) Abort() {
 // Config contains options for cachedStore
 type Config struct {
 	CacheDir               string
+	UUID                   string
+	Volume                 string
+	SharedCache            string
+	PeerCache              bool
+	SharedCacheSize        uint64
 	CacheMode              os.FileMode
 	CacheSize              uint64
 	CacheItems             int64
@@ -543,9 +604,12 @@ type Config struct {
 	CacheEviction          string
 	CacheScanInterval      time.Duration
 	CacheExpire            time.Duration
+	CacheProvider          CacheProvider             `json:"-"`
+	RemoteProvider         *meta.RemoteCacheProvider `json:"-"`
 	OSCache                bool
 	FreeSpace              float32
 	AutoCreate             bool
+	IsShared               bool
 	Compress               string
 	MaxUpload              int
 	MaxDownload            int
@@ -568,7 +632,9 @@ type Config struct {
 	Prefetch               int
 }
 
-func (c *Config) SelfCheck(uuid string) {
+func (c *Config) SelfCheck(uuid string, volume string) {
+	c.UUID = uuid
+	c.Volume = volume
 	if !c.CacheEnabled() {
 		if c.Writeback || c.Prefetch > 0 {
 			logger.Warnf("cache-size is 0, writeback and prefetch will be disabled")
@@ -605,9 +671,17 @@ func (c *Config) SelfCheck(uuid string) {
 			logger.Warnf("verify-cache-checksum should be one of %v", cs)
 			c.CacheChecksum = CsExtend
 		}
-	} else if c.Writeback {
-		logger.Warnf("writeback is not supported in memory cache mode")
-		c.Writeback = false
+		// it's safe to enable writeback in remote cache mode
+		// } else if c.Writeback {
+		// 	logger.Warnf("writeback is not supported in memory cache mode")
+		// 	c.Writeback = false
+	}
+	if strings.HasPrefix(c.SharedCache, "/") {
+		ds := utils.SplitDir(c.SharedCache)
+		for i := range ds {
+			ds[i] = filepath.Join(ds[i], uuid)
+		}
+		c.SharedCache = strings.Join(ds, string(os.PathListSeparator))
 	}
 	if c.Writeback {
 		if !c.CacheFullBlock {
@@ -690,11 +764,11 @@ type cachedStore struct {
 	upLimit         *ratelimit.Bucket
 	downLimit       *ratelimit.Bucket
 
-	cacheHits           prometheus.Counter
+	cacheHits           *prometheus.CounterVec
 	cacheMiss           prometheus.Counter
-	cacheHitBytes       prometheus.Counter
+	cacheHitBytes       *prometheus.CounterVec
 	cacheMissBytes      prometheus.Counter
-	cacheReadHist       prometheus.Histogram
+	cacheReadHist       *prometheus.HistogramVec
 	objectReqsHistogram *prometheus.HistogramVec
 	objectReqErrors     *prometheus.CounterVec
 	objectDataBytes     *prometheus.CounterVec
@@ -828,6 +902,9 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	store.objectReqsHistogram.WithLabelValues("GET", res.sc, "full").Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.WithLabelValues("GET", utils.ErrLabel(err)).Add(1)
+		if strings.Contains(err.Error(), "NoSuchKey") && !strings.Contains(err.Error(), "key is deleted") {
+			time.Sleep(time.Second * 10) // may be in staging - still uploading, wait at most 113s
+		}
 		return fmt.Errorf("get %s: %s", key, err)
 	}
 	if compressed {
@@ -882,7 +959,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 			logger.Infof("background upload at %d:00 ~ %d:00", store.startHour, store.endHour)
 		}
 	}
-	store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
+	store.bcache = newUnionCache(&config, reg, func(key, fpath string, force bool) bool {
 		if fi, err := os.Stat(fpath); err == nil {
 			return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
 		} else {
@@ -949,27 +1026,27 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 }
 
 func (store *cachedStore) initMetrics() {
-	store.cacheHits = prometheus.NewCounter(prometheus.CounterOpts{
+	store.cacheHits = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "blockcache_hits",
 		Help: "read from cached block",
-	})
+	}, []string{"cache_dir"})
 	store.cacheMiss = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "blockcache_miss",
 		Help: "missed read from cached block",
 	})
-	store.cacheHitBytes = prometheus.NewCounter(prometheus.CounterOpts{
+	store.cacheHitBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "blockcache_hit_bytes",
 		Help: "read bytes from cached block",
-	})
+	}, []string{"cache_dir"})
 	store.cacheMissBytes = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "blockcache_miss_bytes",
 		Help: "missed bytes from cached block",
 	})
-	store.cacheReadHist = prometheus.NewHistogram(prometheus.HistogramOpts{
+	store.cacheReadHist = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "blockcache_read_hist_seconds",
 		Help:    "read cached block latency distribution",
-		Buckets: prometheus.ExponentialBuckets(0.00001, 2, 20),
-	})
+		Buckets: prometheus.ExponentialBuckets(0.00001, 2, 19),
+	}, []string{"cache_dir", "range"})
 	store.objectReqsHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "object_request_durations_histogram_seconds",
 		Help:    "Object requests latency distributions.",
@@ -1067,10 +1144,23 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	}
 
 	blen := parseObjOrigSize(key)
-	f, err := openCacheFile(stagingPath, blen, store.conf.CacheChecksum)
+	// f, err := openCacheFile(stagingPath, blen, store.conf.CacheChecksum)
+	f, err := store.bcache.load(key, WithLength(blen), WithOffset(0))
 	if err != nil {
 		if store.isPendingValid(key) {
-			logger.Errorf("Open staging file %s: %s", stagingPath, err)
+			if os.IsNotExist(err) || errors.Is(err, errNotCached) {
+				ctx, cancel := context.WithTimeout(context.Background(), store.conf.PutTimeout)
+				defer cancel()
+				if _, herr := store.storage.Head(ctx, key); herr == nil { // already uploaded by other instances
+					store.bcache.uploaded(key, blen)
+					store.removePending(key)
+					_ = store.bcache.removeStage(key) // trigger update metrics, should only remove local stage
+				} else {
+					logger.Errorf("Staging file %s(key: %s) is unavailable: %s, and oss head key failed: %s", stagingPath, key, err, herr)
+				}
+			} else {
+				logger.Errorf("Open staging file %s: %s, key: %s", stagingPath, err, key)
+			}
 		} else {
 			logger.Debugf("Key %s is not needed, drop it", key)
 		}
@@ -1079,9 +1169,9 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	block := NewOffPage(blen)
 	_, err = f.ReadAt(block.Data, 0)
 	tierID := uint8(0)
-	if err == nil {
+	if cf, ok := f.(*cacheFile); err == nil && ok {
 		footer := &stageFooter{}
-		if ferr := footer.unmarshal(f); ferr != nil {
+		if ferr := footer.unmarshal(cf); ferr != nil {
 			logger.Warnf("Parse stage footer of %s failed, upload with default tier: %s", stagingPath, ferr)
 		} else {
 			tierID = footer.Tier
@@ -1098,6 +1188,29 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 		logger.Debugf("Key %s is not needed, drop it", key)
 		return
 	}
+
+	if blen > 1<<20 { // 1M threshold here to reduce IOPS, our OSS is too slow for HEAD requests
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), store.conf.PutTimeout)
+		defer cancel()
+		sc := object.DefaultStorageClass
+		obj, err := store.storage.Head(ctx, key)
+		if obj != nil && obj.StorageClass() != "" {
+			sc = obj.StorageClass()
+		}
+		store.objectReqsHistogram.WithLabelValues("HEAD", sc, "full").Observe(time.Since(start).Seconds())
+		if err == nil { // cancel upload if already exists
+			logger.Debugf("Key %s already exists, skip uploading staging file", key)
+			store.bcache.uploaded(key, blen)
+			store.removePending(key)
+			if err := store.bcache.removeStage(key); err != nil {
+				logger.Warnf("failed to remove stage %s, in head staging file", stagingPath)
+			}
+			block.Release()
+			return
+		}
+	}
+
 	ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
 	store.stageBlockDelay.Add(time.Since(item.ts).Seconds())
 	if err = store.upload(ctx, key, block, nil); err == nil {
@@ -1112,6 +1225,12 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 			}
 		}
 	}
+}
+
+func (store *cachedStore) tooManyPending() bool {
+	store.pendingMutex.Lock()
+	defer store.pendingMutex.Unlock()
+	return len(store.pendingKeys) >= 500*1024 // only allow max 500k pending staging files per client
 }
 
 func (store *cachedStore) addDelayedStaging(key, stagingPath string, added time.Time, force bool) bool {
@@ -1194,12 +1313,18 @@ func (store *cachedStore) Remove(id uint64, length int) error {
 	return r.Remove()
 }
 
-func (store *cachedStore) FillCache(id uint64, length uint32) error {
+func (store *cachedStore) FillCache(id uint64, length uint32, opts ...LoadOpt) error {
 	r := sliceForRead(id, int(length), store)
 	keys := r.keys()
 	var err error
+	options := &loadOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
 	for _, k := range keys {
-		if _, existed := store.bcache.exist(k); existed { // already cached
+		// Currently we don't support different providers for the same inode, if we have block A in other node, but following code may overwrite this file's provider to this node, so no one knows where to find block A's provider
+		// Also check peer but won't use it here, because we want to invalidate peer cache if the provider is offline
+		if loc, existed := store.bcache.exist(k, opts...); existed && !strings.HasPrefix(loc, PeerCachePrefix) { // already cached
 			continue
 		}
 		size := parseObjOrigSize(k)
@@ -1208,11 +1333,38 @@ func (store *cachedStore) FillCache(id uint64, length uint32) error {
 			continue
 		}
 		p := NewOffPage(size)
+
+		// source := sourceLocal
+		// cacheRoot := "unknown"
+		// opts = append(opts, WithCacheSource(&source), WithCacheRoot(&cacheRoot))
+		// if r, err := store.bcache.load(k, opts...); err == nil { // try read from peer
+		// 	n, errIn := r.ReadAt(p.Data, 0)
+		// 	r.Close()
+		// 	store.cacheHitBytes.WithLabelValues(cacheRoot).Add(float64(n))
+		// 	if errIn != nil {
+		// 		logger.Warnf("Failed to read %s: %s", k, errIn)
+		// 	} else if n != len(p.Data) {
+		// 		logger.Warnf("Read %s length mismatch: %d != %d", k, n, len(p.Data))
+		// 	} else if source != sourcePeer {
+		// 		logger.Warnf("Read %s source %s, expected %s", k, source, sourcePeer)
+		// 	} else {
+		// 		store.bcache.cache(k, p, true, !store.conf.OSCache)
+		// 		p.Release()
+		// 		continue // already cached
+		// 	}
+		// }
+
 		if e := store.load(context.TODO(), k, p, true, true); e != nil {
 			logger.Warnf("Failed to load key: %s %s", k, e)
 			err = e
 		}
 		p.Release()
+	}
+	if err == nil && options.inode != 0 && store.conf.CacheProvider != nil {
+		store.conf.CacheProvider.InvalidateProvider(options.inode, "") // force override - when user runs `warmup`, it means he wants current node acting as cache provider
+		store.conf.CacheProvider.PublishProvider(options.inode)
+	} else if options.inode == 0 {
+		logger.Warnf("Warmup options missing inode, cache provider will not be published")
 	}
 	return err
 }
@@ -1226,13 +1378,13 @@ func (store *cachedStore) EvictCache(id uint64, length uint32) error {
 	return nil
 }
 
-func (store *cachedStore) CheckCache(id uint64, length uint32, handler func(exists bool, loc string, size int)) error {
+func (store *cachedStore) CheckCache(id uint64, length uint32, handler func(exists bool, loc string, size int), opts ...LoadOpt) error {
 	r := sliceForRead(id, int(length), store)
 	keys := r.keys()
 	var loc string
 	var existed bool
 	for i, k := range keys {
-		loc, existed = store.bcache.exist(k)
+		loc, existed = store.bcache.exist(k, opts...)
 		if handler != nil {
 			handler(existed, loc, r.blockSize(i))
 		}

@@ -18,11 +18,14 @@ package chunk
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"sync/atomic"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -84,7 +87,8 @@ func (p *Page) Release() {
 	if pageStack {
 		p.stack = append(p.stack, debug.Stack()...)
 	}
-	if atomic.AddInt32(&p.refs, -1) == 0 {
+	ref := atomic.AddInt32(&p.refs, -1)
+	if ref == 0 {
 		if p.offheap {
 			utils.Free(p.Data)
 		}
@@ -93,6 +97,8 @@ func (p *Page) Release() {
 			p.dep = nil
 		}
 		p.Data = nil
+	} else if ref < 0 {
+		panic(fmt.Sprintf("release page %p too many times(%d), stack: %s", p, ref, string(p.stack)))
 	}
 }
 
@@ -136,3 +142,45 @@ func (r *pageReader) Close() error {
 	}
 	return nil
 }
+
+func (r *pageReader) Stat() (fs.FileInfo, error) {
+	return r, nil
+}
+
+func (r *pageReader) Name() string {
+	return "pageReader"
+}
+
+func (r *pageReader) Size() int64 {
+	return int64(len(r.p.Data))
+}
+
+func (r *pageReader) Mode() fs.FileMode {
+	return 0
+}
+
+func (r *pageReader) ModTime() time.Time {
+	return time.Time{} // no `Last-Modified` header
+}
+
+func (r *pageReader) IsDir() bool {
+	return false
+}
+
+func (r *pageReader) Sys() any {
+	return nil
+}
+
+func (r *pageReader) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekStart {
+		if offset >= 0 && offset <= int64(len(r.p.Data)) {
+			r.off = int(offset)
+			return int64(r.off), nil
+		}
+		return 0, fmt.Errorf("invalid offset: %d, total len: %d", offset, len(r.p.Data))
+	}
+	return 0, fmt.Errorf("unsupported whence: %d", whence)
+}
+
+var _ io.Seeker = &pageReader{}
+var _ fs.FileInfo = &pageReader{}

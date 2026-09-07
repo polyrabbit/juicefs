@@ -346,6 +346,7 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	conf.Subdir = c.String("subdir")
 	conf.SkipDirMtime = utils.Duration(c.String("skip-dir-mtime"))
 	conf.Sid, _ = strconv.ParseUint(os.Getenv("_JFS_META_SID"), 10, 64)
+	conf.RemoteCache = c.String("remote-cache")
 	conf.SortDir = c.Bool("sort-dir")
 	conf.FastStatfs = c.Bool("fast-statfs")
 
@@ -395,6 +396,9 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		UploadHours:            c.String("upload-hours"),
 
 		CacheDir:          c.String("cache-dir"),
+		SharedCache:       c.String("shared-cache"),
+		PeerCache:         c.Bool("peer-cache"),
+		SharedCacheSize:   utils.ParseBytes(c, "shared-cache-size", 'M'),
 		CacheSize:         utils.ParseBytes(c, "cache-size", 'M'),
 		CacheItems:        c.Int64("cache-items"),
 		FreeSpace:         float32(c.Float64("free-space-ratio")),
@@ -420,7 +424,7 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 	if chunkConf.DownloadLimit == 0 {
 		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 	}
-	chunkConf.SelfCheck(format.UUID)
+	chunkConf.SelfCheck(format.UUID, format.Name)
 	return chunkConf
 }
 
@@ -673,14 +677,18 @@ func mount(c *cli.Context) error {
 	}
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
-
-	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
-	registerMetaMsg(metaCli, store, chunkConf)
-
 	err = metaCli.NewSession(true)
 	if err != nil {
 		logger.Fatalf("new session: %s", err)
 	}
+	if metaCli.GetRemoteCacheProvider() != nil {
+		chunkConf.RemoteProvider = metaCli.GetRemoteCacheProvider()
+	}
+	if metaCli.Name() == "tikv" && chunkConf.PeerCache && chunkConf.RemoteProvider == nil {
+		chunkConf.CacheProvider = metaCli
+	}
+	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	registerMetaMsg(metaCli, store, chunkConf)
 
 	metaCli.OnReload(func(fmt *meta.Format) {
 		updateFormat(c)(fmt)

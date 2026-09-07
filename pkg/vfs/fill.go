@@ -87,10 +87,11 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 		}
 
 		var handler sliceHandler
+		currentLoc := make(map[string]uint64)
 		switch action {
 		case WarmupCache:
 			handler = func(s meta.Slice) error {
-				return c.store.FillCache(s.Id, s.Size)
+				return c.store.FillCache(s.Id, s.Size, chunk.WithInode(f.ino))
 			}
 
 			if c.conf.Meta.OpenCache > 0 {
@@ -108,13 +109,14 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 				if exists {
 					resp.Lock()
 					resp.Locations[loc] += uint64(size)
+					currentLoc[loc] += uint64(size) // avoid concurrent map write
 					resp.Unlock()
 				} else {
 					atomic.AddUint64(&resp.MissBytes, uint64(size))
 				}
 			}
 			handler = func(s meta.Slice) error {
-				return c.store.CheckCache(s.Id, s.Size, blockHandler)
+				return c.store.CheckCache(s.Id, s.Size, blockHandler, chunk.WithInode(f.ino))
 			}
 		}
 
@@ -122,6 +124,17 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 		err := iter.Iterate(handler, concurrent)
 		if err != nil {
 			logger.Errorf("%s error : %s", action, err)
+		} else if action == CheckCache && c.conf.Chunk.CacheProvider != nil {
+			var localCachedSize uint64
+			for loc, size := range currentLoc {
+				if strings.HasPrefix(loc, chunk.PeerCachePrefix) {
+					break
+				}
+				localCachedSize += size
+			}
+			if localCachedSize == f.size { // Only publish if all slices are cached locally, and no one else is providing this inode.
+				c.meta.PublishProvider(f.ino)
+			}
 		}
 
 		atomic.AddUint64(&resp.FileCount, 1)
@@ -138,6 +151,7 @@ func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string
 	concurrent := make(chan token, threads)
 	wg := sync.WaitGroup{}
 	wg.Add(1)
+	var evicedInodes []Ino
 	go func() {
 		defer wg.Done()
 		for f := range todo {
@@ -145,6 +159,9 @@ func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string
 				return
 			}
 			c.cacheFile(ctx, action, resp, concurrent, &wg, f)
+			if action == EvictCache {
+				evicedInodes = append(evicedInodes, f.ino)
+			}
 		}
 	}()
 
@@ -170,6 +187,8 @@ func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string
 
 	if ctx.Canceled() {
 		logger.Infof("%s cancelled", action)
+	} else if action == EvictCache && c.meta.GetRemoteCacheProvider() == nil {
+		c.meta.OfflineCacheProvider(evicedInodes...) // to run just once
 	}
 	logger.Infof("%s %d paths in %s", action, len(paths), time.Since(start))
 }

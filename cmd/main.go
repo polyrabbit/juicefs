@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/grafana/pyroscope-go"
 	_ "github.com/grafana/pyroscope-go/godeltaprof/http/pprof"
+	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/sirupsen/logrus"
@@ -333,6 +335,7 @@ func setup0(c *cli.Context, min, max int) {
 			for port := 6060; port < 6100; port++ {
 				debugAgent = fmt.Sprintf("127.0.0.1:%d", port)
 				logger.Debugf("Debug agent listening on %s", debugAgent)
+				_, meta.CachePort, _ = net.SplitHostPort(debugAgent)
 				_ = http.ListenAndServe(debugAgent, nil)
 			}
 		})

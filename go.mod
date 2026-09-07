@@ -26,7 +26,7 @@ require (
 	github.com/charlievieth/fastwalk v1.0.14
 	github.com/cloudsoda/go-smb2 v0.0.0-20250228001242-d4c70e6251cc
 	github.com/colinmarc/hdfs/v2 v2.4.0
-	github.com/davies/groupcache v0.0.0-20230821031435-e4e8362f58e1
+	github.com/davies/groupcache v0.0.0-20250102063706-d70b0aa12b5e
 	github.com/dgraph-io/badger/v4 v4.9.1
 	github.com/dustin/go-humanize v1.0.1
 	github.com/emmansun/gmsm v0.41.1
@@ -107,6 +107,10 @@ require (
 	storj.io/uplink v1.14.2
 	xorm.io/xorm v1.0.7
 )
+
+require github.com/puzpuzpuz/xsync/v3 v3.4.0
+
+require github.com/zeebo/xxh3 v1.0.2
 
 require (
 	cel.dev/expr v0.25.1 // indirect

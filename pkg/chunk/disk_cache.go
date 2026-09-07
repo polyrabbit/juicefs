@@ -94,6 +94,7 @@ type cacheStore struct {
 	scanned   bool
 	stageFull bool
 	rawFull   bool
+	isShared  bool
 	checksum  string // checksum level
 	uploader  func(key, path string, force bool) bool
 
@@ -133,6 +134,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 		hashPrefix:          config.HashPrefix,
 		scanInterval:        config.CacheScanInterval,
 		cacheExpire:         config.CacheExpire,
+		isShared:            config.IsShared,
 		keys:                keyIndex,
 		pending:             make(chan pendingFile, pendingPages),
 		pages:               make(map[string]*Page),
@@ -159,7 +161,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 
 	c.createLockFile()
 	go c.checkLockFile()
-	go c.flush()
+	go c.flush() // single threaded to avoid saturating disk bandwidth and impacting other tasks
 	go c.checkFreeSpace()
 	if c.cacheExpire > 0 {
 		go c.cleanupExpire()
@@ -368,6 +370,9 @@ func (cache *cacheStore) checkFreeSpace() {
 		if cache.rawFull {
 			cache.uploadStaging()
 		}
+		cache.m.cacheUsedRatio.WithLabelValues("space").Set(float64(1 - usage.br))
+		cache.m.cacheUsedRatio.WithLabelValues("inode").Set(float64(1 - usage.fr))
+		cache.m.cacheUsedRatio.WithLabelValues("limit").Set(float64(1 - cache.freeRatio))
 		time.Sleep(time.Second)
 	}
 	logger.Infof("stop checkFreeSpace at %s", cache.dir)
@@ -603,6 +608,9 @@ func (cache *cacheStore) cache(key string, p *Page, force, dropCache bool) {
 	}
 	p.Acquire()
 	cache.pages[key] = p
+	if !strings.HasSuffix(key, strconv.Itoa(len(p.Data))) {
+		panic(fmt.Sprintf("key %s does not match data length %d", key, len(p.Data)))
+	}
 	atomic.AddInt64(&cache.totalPages, int64(cap(p.Data)))
 	select {
 	case cache.pending <- pendingFile{key, p, dropCache}:
@@ -660,14 +668,17 @@ func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tie
 	defer func() {
 		cache.m.cacheWriteHist.Observe(time.Since(start).Seconds())
 	}()
-	cache.createDir(filepath.Dir(path))
-	tmp := path + ".tmp"
+	dirCost := cache.createDir(filepath.Dir(path))
+	createDirEnd := time.Now()
+	timestamp := start.UnixNano()
+	tmp := fmt.Sprintf("%s.%d.tmp", path, timestamp)
 
 	var f *os.File
 	err = cache.checkErr(func() error {
 		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE, cache.mode)
 		return err
 	})
+	openEnd := time.Now()
 	if err != nil {
 		logger.Warnf("Can't create cache file %s: %s", tmp, err)
 		return err
@@ -710,17 +721,34 @@ func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tie
 	if dropCache {
 		dropOSCache(f)
 	}
+	writeEnd := time.Now()
 	if err = cache.closeFile(f); err != nil {
 		logger.Warnf("Close cache file %s failed: %s", tmp, err)
 		return
 	}
+	closeEnd := time.Now()
 	if err = cache.renameFile(tmp, path); err != nil {
 		logger.Warnf("Rename cache file %s -> %s failed: %s", tmp, path, err)
+	}
+	renameEnd := time.Now()
+	if time.Since(start) > 3*time.Second {
+		logger.Warnf("slow request writing block cache %s, total: %s createdir: %s (%s) open: %s write: %s close: %s rename: %s", path, time.Since(start), createDirEnd.Sub(start), dirCost, openEnd.Sub(createDirEnd), writeEnd.Sub(openEnd), closeEnd.Sub(writeEnd), renameEnd.Sub(closeEnd))
 	}
 	return
 }
 
-func (cache *cacheStore) createDir(dir string) {
+type createDirCost struct {
+	stat      time.Duration
+	mkdir     time.Duration
+	chmod     time.Duration
+	updatemod time.Duration
+}
+
+func (cost createDirCost) String() string {
+	return fmt.Sprintf("stat: %s, mkdir: %s, chmod: %s, updatemod: %s", cost.stat, cost.mkdir, cost.chmod, cost.updatemod)
+}
+
+func (cache *cacheStore) createDir(dir string) (cost createDirCost) {
 	// who can read the cache, should be able to access the directories and add new file.
 	_ = cache.checkErr(func() error {
 		readmode := cache.mode & 0444
@@ -728,18 +756,33 @@ func (cache *cacheStore) createDir(dir string) {
 		var st os.FileInfo
 		var err error
 		dir = filepath.Clean(dir) // `CacheManager` appends "/" to dir, remove it so that following `filepath.Dir` returns the parent dir
-		if st, err = os.Stat(dir); os.IsNotExist(err) {
+		timedStat := func(dir string) (os.FileInfo, error) {
+			start := time.Now()
+			st, err = os.Stat(dir)
+			cost.stat = time.Since(start)
+			return st, err
+		}
+		if st, err = timedStat(dir); os.IsNotExist(err) {
 			if filepath.Dir(dir) != dir {
 				cache.createDir(filepath.Dir(dir))
 			}
+			start := time.Now()
 			_ = os.Mkdir(dir, mode)
+			cost.mkdir = time.Since(start)
+			start = time.Now()
+			defer func() {
+				cost.chmod = time.Since(start)
+			}()
 			// umask may remove some permissions
 			return os.Chmod(dir, mode)
 		} else if strings.HasPrefix(dir, cache.dir) && err == nil && st.Mode().Perm() != mode.Perm() { // check permission only
+			start := time.Now()
 			changeMode(dir, st, mode)
+			cost.updatemod = time.Since(start)
 		}
 		return err
 	})
+	return
 }
 
 func (cache *cacheStore) getCacheKey(key string) cacheKey {
@@ -807,10 +850,17 @@ func (cache *cacheStore) remove(key string, staging bool) {
 	}
 }
 
-func (cache *cacheStore) load(key string) (ReadCloser, error) {
+func (cache *cacheStore) load(key string, opts ...LoadOpt) (ReadCloser, error) {
+	options := &loadOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
 	cache.Lock()
 	defer cache.Unlock()
 	if p, ok := cache.pages[key]; ok {
+		if options.cacheRoot != nil {
+			*options.cacheRoot = "memory_page"
+		}
 		return NewPageReader(p), nil
 	}
 	k := cache.getCacheKey(key)
@@ -835,13 +885,28 @@ func (cache *cacheStore) load(key string) (ReadCloser, error) {
 			cache.used -= int64(it.size + 4096)
 		}
 	}
+	if err == nil {
+		if options.cacheRoot != nil {
+			*options.cacheRoot = filepath.Dir(strings.TrimRight(cache.dir, "/"))
+		}
+		if options.inStage != nil {
+			*options.inStage = f.inStage
+		}
+	}
 	return f, err
 }
 
-func (cache *cacheStore) exist(key string) (bool, error) {
+func (cache *cacheStore) exist(key string, opts ...LoadOpt) (bool, error) {
+	options := &loadOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
 	cache.Lock()
 	defer cache.Unlock()
 	if _, ok := cache.pages[key]; ok {
+		if options.cacheRoot != nil {
+			*options.cacheRoot = "memory_page"
+		}
 		return true, nil
 	}
 	k := cache.getCacheKey(key)
@@ -849,9 +914,10 @@ func (cache *cacheStore) exist(key string) (bool, error) {
 		return false, errNotCached
 	}
 	cache.Unlock()
+	var fi os.FileInfo
 	var err error
 	err = cache.checkErr(func() error {
-		_, err = os.Stat(cache.cachePath(key))
+		fi, err = os.Stat(cache.cachePath(key))
 		if err != nil && !os.IsNotExist(err) {
 			logger.Warnf("Stat %s failed: %s", cache.cachePath(key), err)
 		}
@@ -860,6 +926,20 @@ func (cache *cacheStore) exist(key string) (bool, error) {
 
 	cache.Lock()
 	if err == nil {
+		if options.cacheRoot != nil {
+			*options.cacheRoot = filepath.Dir(strings.TrimRight(cache.dir, "/"))
+		}
+		if options.inStage != nil {
+			*options.inStage = getNlink(fi) > 1
+		}
+		// `exist()` is only called by warmup/checkcache, touch blocks so they won't disappear soon due to expire policy
+		if getAtime(fi).Before(time.Now().AddDate(0, 0, -1)) {
+			if err = os.Chtimes(cache.cachePath(key), time.Now(), time.Time{}); err != nil {
+				logger.Warnf("Failed to update atime of %s: %v", cache.cachePath(key), err)
+			} else {
+				logger.Debugf("Updated atime of %s", cache.cachePath(key))
+			}
+		}
 		return true, nil
 	} else if it := cache.keys.remove(k, false); it != nil {
 		cache.used -= int64(it.size + 4096)
@@ -880,7 +960,16 @@ func (cache *cacheStore) flush() {
 	for {
 		w := <-cache.pending
 		path := cache.cachePath(w.key)
-		if cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache, 0) == nil {
+		exist := false
+		// Two cases where cache may already exist:
+		// 1. block from peer cache may be written to gpfs again
+		// 2. load/read from cache timeout, getting from oss may result in a cache write
+		_, err := os.Stat(path)
+		if err == nil {
+			exist = true
+			logger.Debugf("Cache file %s already exists, may be it's read from peer cache", w.key)
+		}
+		if cache.enabled() && !exist && cache.flushPage(path, w.page.Data, w.dropCache, 0) == nil {
 			cache.add(w.key, int32(len(w.page.Data)), uint32(time.Now().Unix()))
 		}
 		cache.Lock()
@@ -1025,7 +1114,9 @@ func (cache *cacheStore) cleanupFull() {
 		if !cache.available() {
 			break
 		}
-		_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
+		if err := cache.removeFile(cache.cachePath(cache.getPathFromKey(k))); err != nil && !os.IsNotExist(err) {
+			logger.Warnf("remove %s failed: %s", cache.cachePath(cache.getPathFromKey(k)), err)
+		}
 	}
 	cache.Lock()
 }
@@ -1097,7 +1188,7 @@ func (cache *cacheStore) scanCached(fast bool) {
 	cache.Unlock()
 
 	var start = time.Now()
-	var oneMinAgo = start.Add(-time.Minute)
+	var oneMinAgo = start.Add(-time.Hour)
 
 	cachePrefix := filepath.Join(cache.dir, cacheDir)
 	logger.Debugf("Scan %s to find cached blocks", cachePrefix)
@@ -1149,7 +1240,9 @@ func (cache *cacheStore) scanCached(fast bool) {
 	})
 	cache.Lock()
 	cache.scanned = true
-	logger.Debugf("Found %s cached blocks (%s) in %s with %s", humanize.Comma(int64(cache.keys.len())), humanize.IBytes(uint64(cache.used)), cache.dir, time.Since(start))
+	if time.Since(start) > 10*time.Minute {
+		logger.Infof("Found %s cached blocks (%s) in %s with %s", humanize.Comma(int64(cache.keys.len())), humanize.IBytes(uint64(cache.used)), cache.dir, time.Since(start))
+	}
 	cache.Unlock()
 }
 
@@ -1161,14 +1254,28 @@ func (cache *cacheStore) scanStaging() {
 	}
 
 	var start = time.Now()
-	var oneMinAgo = start.Add(-time.Minute)
+	var oneMinAgo = start.Add(-time.Hour)
 	var count, usage uint64
 	stagingPrefix := filepath.Join(cache.dir, stagingDir)
+
+	if info, err := os.Stat(stagingPrefix); err != nil {
+		if !os.IsNotExist(err) {
+			logger.Warnf("Failed to stat %s: %v", stagingPrefix, err)
+		}
+	} else if time.Since(info.ModTime()) <= time.Hour { // once per hour
+		return
+	} else if err = os.Chtimes(stagingPrefix, time.Now(), time.Now()); err != nil {
+		logger.Warnf("Failed to update mtime of %s: %v", stagingPrefix, err)
+	}
+
 	logger.Debugf("Scan %s to find staging blocks", stagingPrefix)
 	_ = fastwalk.Walk(nil, stagingPrefix, func(path string, d fs.DirEntry, err error) error {
 		// this func should be concurrent safe
 		if err != nil {
-			return nil // ignore it
+			if !os.IsNotExist(err) {
+				logger.Warnf("Failed to walk %s: %s, try again later", path, err) // stop duplicated upload, will try again next time
+			}
+			return err
 		}
 		if d.IsDir() || strings.HasSuffix(path, ".tmp") {
 			fi, err := d.Info()
@@ -1265,8 +1372,8 @@ func expandDir(pattern string) []string {
 type CacheManager interface {
 	cache(key string, p *Page, force, dropCache bool)
 	remove(key string, staging bool)
-	load(key string) (ReadCloser, error)
-	exist(key string) (string, bool)
+	load(key string, opts ...LoadOpt) (ReadCloser, error)
+	exist(key string, opts ...LoadOpt) (string, bool)
 	uploaded(key string, size int)
 	stage(key string, data []byte, tierID uint8) (string, error)
 	removeStage(key string) error
@@ -1278,7 +1385,11 @@ type CacheManager interface {
 
 func newCacheManager(config *Config, reg prometheus.Registerer, uploader func(key, path string, force bool) bool) CacheManager {
 	getEnvs()
-	metrics := newCacheManagerMetrics(reg)
+	cacheRoot := filepath.Dir(strings.TrimRight(config.CacheDir, "/")) // works only for one dir
+	if cacheRoot == "." {
+		cacheRoot = config.CacheDir
+	}
+	metrics := newCacheManagerMetrics(reg, cacheRoot)
 	if config.CacheDir == "memory" || !config.CacheEnabled() {
 		return newMemStore(config, metrics)
 	}
@@ -1431,32 +1542,32 @@ type ReadCloser interface {
 	io.Closer
 }
 
-func (m *cacheManager) load(key string) (ReadCloser, error) {
+func (m *cacheManager) load(key string, opts ...LoadOpt) (ReadCloser, error) {
 	store := m.getStore(key)
 	if store == nil {
 		return nil, errors.New("no available cache dir")
 	}
-	r, err := store.load(key)
+	r, err := store.load(key, opts...)
 	if err == errNotCached {
 		legacy := m.getStoreLegacy(key)
 		if legacy != store && legacy != nil {
-			r, err = legacy.load(key)
+			r, err = legacy.load(key, opts...)
 		}
 	}
 	return r, err
 }
 
-func (m *cacheManager) exist(key string) (string, bool) {
+func (m *cacheManager) exist(key string, opts ...LoadOpt) (string, bool) {
 	store := m.getStore(key)
 	if store == nil {
 		return "", false
 	}
 	loc := store.dir
-	existed, err := store.exist(key)
+	existed, err := store.exist(key, opts...)
 	if err == errNotCached {
 		legacy := m.getStoreLegacy(key)
 		if legacy != store && legacy != nil {
-			existed, _ = legacy.exist(key)
+			existed, _ = legacy.exist(key, opts...)
 			loc = legacy.dir
 		}
 	}
@@ -1476,6 +1587,26 @@ func (m *cacheManager) stage(key string, data []byte, tierID uint8) (string, err
 		return store.stage(key, data, tierID)
 	}
 	return "", errors.New("no available cache dir")
+}
+
+func (u *cacheManager) StageKeys() (dir string, jsonStores []map[string]interface{}) {
+	for _, s := range u.stores {
+		storeMap := make(map[string]interface{})
+		storeMap["scanned"] = s.scanned
+		storeMap["used"] = humanize.IBytes(uint64(s.used))
+		keys := make(map[string]map[string]interface{}, s.keys.len())
+		s.Lock()
+		for k, v := range s.keys.randomIter() {
+			if v.size <= 0 {
+				keys[k.String()] = map[string]interface{}{"size": v.size, "atime": time.Unix(int64(v.atime), 0).Format(time.RFC3339)}
+			}
+		}
+		s.Unlock()
+		storeMap["stage_keys"] = keys
+		jsonStores = append(jsonStores, storeMap)
+		dir = s.dir
+	}
+	return
 }
 
 func (m *cacheManager) uploaded(key string, size int) {
@@ -1594,6 +1725,8 @@ type cacheFile struct {
 	csLevel   string
 	size      int64 // size of file
 	footerOff int64 // offset of stageFooter in file (0 if none)
+
+	inStage bool
 }
 
 // Calculate 32-bits checksum for every 32 KiB data, so 512 Bytes for 4 MiB in total
@@ -1644,7 +1777,7 @@ func openCacheFile(name string, length int, level string) (*cacheFile, error) {
 		level = CsNone
 		footerOff = int64(length)
 	}
-	cf := &cacheFile{File: fp, length: length, csLevel: level, footerOff: footerOff, size: fi.Size()}
+	cf := &cacheFile{File: fp, length: length, csLevel: level, footerOff: footerOff, size: fi.Size(), inStage: getNlink(fi) > 1}
 	return cf, nil
 }
 

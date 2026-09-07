@@ -233,6 +233,25 @@ func dataCacheFlags() []cli.Flag {
 			Usage: "directory paths of local cache, use colon to separate multiple paths",
 		},
 		&cli.StringFlag{
+			Name:  "shared-cache",
+			Usage: "url of a shared cache server",
+		},
+		&cli.BoolFlag{
+			Name:  "peer-cache",
+			Usage: "enable peer-to-peer cache sharing",
+			Value: true,
+		},
+		&cli.StringFlag{
+			Name:  "shared-cache-size",
+			Value: "200T", // should be enough two-day usage
+			Usage: "size of shared cached object for read in MiB",
+		},
+		&cli.StringFlag{
+			Name:  "remote-cache",
+			Usage: "cluster name of remote cache",
+			Value: "dev",
+		},
+		&cli.StringFlag{
 			Name:  "cache-mode",
 			Value: "0600", // only owner can read/write cache
 			Usage: "file permissions for cached blocks",

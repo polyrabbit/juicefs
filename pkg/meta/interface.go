@@ -378,6 +378,7 @@ type SessionInfo struct {
 	Version    string
 	HostName   string
 	IPAddrs    []string `json:",omitempty"`
+	CachePort  string
 	MountPoint string
 	MountTime  time.Time
 	ProcessID  int
@@ -503,6 +504,12 @@ type Meta interface {
 	GetParents(ctx Context, inode Ino) map[Ino]int
 	// GetDirStat returns the space and inodes usage of a directory.
 	GetDirStat(ctx Context, inode Ino) (stat *dirStat, st syscall.Errno)
+
+	PublishProvider(inode Ino)
+	GetCacheProvider(inode Ino) (provider string)
+	InvalidateProvider(inode Ino, provider string)
+	OfflineCacheProvider(inodes ...Ino) syscall.Errno
+	GetRemoteCacheProvider() *RemoteCacheProvider
 
 	// GetXattr returns the value of extended attribute for given name.
 	GetXattr(ctx Context, inode Ino, name string, vbuff *[]byte) syscall.Errno

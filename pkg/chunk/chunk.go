@@ -41,9 +41,9 @@ type ChunkStore interface {
 	NewReader(id uint64, length int) Reader
 	NewWriter(id uint64, tierID uint8) Writer
 	Remove(id uint64, length int) error
-	FillCache(id uint64, length uint32) error
+	FillCache(id uint64, length uint32, opts ...LoadOpt) error
 	EvictCache(id uint64, length uint32) error
-	CheckCache(id uint64, length uint32, handler func(exists bool, loc string, size int)) error
+	CheckCache(id uint64, length uint32, handler func(exists bool, loc string, size int), opts ...LoadOpt) error
 	UsedMemory() int64
 	UpdateLimit(upload, download int64)
 	BlobStorage() object.ObjectStorage

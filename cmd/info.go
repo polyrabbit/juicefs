@@ -189,7 +189,7 @@ func info(ctx *cli.Context) error {
 		if len(resp.Objects) > 0 {
 			fmt.Println(" objects:")
 			results := make([][]string, 0, 1+len(resp.Objects))
-			results = append(results, []string{"chunkIndex", "objectName", "size", "offset", "length", "pos"})
+			results = append(results, []string{"chunkIndex", "objectName", "size", "offset", "length", "pos", "peer"})
 			var chunkOffset, lastChunk uint64
 			for _, o := range resp.Objects {
 				if lastChunk != o.ChunkIndex {
@@ -208,6 +208,7 @@ func info(ctx *cli.Context) error {
 					strconv.FormatUint(uint64(o.Off), 10),
 					strconv.FormatUint(uint64(o.Len), 10),
 					strconv.FormatUint(pos, 10),
+					o.Peer,
 				})
 				chunkOffset += uint64(o.Len)
 			}

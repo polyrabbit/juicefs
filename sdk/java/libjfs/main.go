@@ -708,7 +708,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		if chunkConf.DownloadLimit == 0 {
 			chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 		}
-		chunkConf.SelfCheck(format.UUID)
+		chunkConf.SelfCheck(format.UUID, format.Name)
 		store := chunk.NewCachedStore(blob, chunkConf, registerer)
 		m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 			id := args[0].(uint64)

@@ -213,6 +213,9 @@ func (s *sliceReader) run() {
 	var n int
 
 	ctx := context.WithValue(s.ctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
+	if indx == uint32(length/meta.ChunkSize) {
+		ctx = context.WithValue(ctx, meta.CtxKey("lastChunk"), true)
+	}
 	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
 
 	f.Lock()

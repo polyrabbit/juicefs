@@ -216,13 +216,18 @@ func initForMdtest(c *cli.Context, mp string, metaUrl string) *fs.FileSystem {
 	logger.Infof("Data use %s", blob)
 
 	chunkConf := getChunkConf(c, format)
-	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
-	registerMetaMsg(m, store, chunkConf)
-
 	err = m.NewSession(true)
 	if err != nil {
 		logger.Fatalf("new session: %s", err)
 	}
+	if m.GetRemoteCacheProvider() != nil {
+		chunkConf.RemoteProvider = m.GetRemoteCacheProvider()
+	}
+	if chunkConf.PeerCache && chunkConf.RemoteProvider == nil {
+		chunkConf.CacheProvider = m
+	}
+	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	registerMetaMsg(m, store, chunkConf)
 
 	conf := getVfsConf(c, metaConf, format, chunkConf)
 	conf.AccessLog = c.String("access-log")
