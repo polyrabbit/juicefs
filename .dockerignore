@@ -1,0 +1,5 @@
+juicefs
+juicefs.mac
+*.oci
+.git
+*.log

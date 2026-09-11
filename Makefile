@@ -2,7 +2,7 @@ export GO111MODULE=on
 
 all: juicefs
 
-REVISION := $(shell git rev-parse --short HEAD 2>/dev/null)
+REVISION := $(shell git rev-parse --short HEAD 2>/dev/null)$(if $(shell git status --porcelain --untracked-files=no 2>/dev/null),.dirty)
 REVISIONDATE := $(shell git log -1 --pretty=format:'%cd' --date short 2>/dev/null)
 PKG := github.com/juicedata/juicefs/pkg/version
 GCFLAGS =
@@ -14,7 +14,7 @@ ifneq ($(strip $(REVISION)),) # Use git clone
 endif
 
 ifeq ($(BUILD),release)
-	LDFLAGS += -s -w
+#	LDFLAGS += -s -w  # Keep release builds debuggable; do not strip symbols.
 else ifeq ($(BUILD),debug)
 	GCFLAGS := all=-N -l
 endif
@@ -27,6 +27,9 @@ ifdef STATIC
 	export CC
 endif
 
+# Let Go track source dependencies and refresh Git metadata on every build.
+.PHONY: juicefs juicefs.lite juicefs.ceph juicefs.fdb juicefs.gluster juicefs.all juicefs.exe
+
 juicefs: Makefile cmd/*.go pkg/*/*.go go.*
 	go version
 	go build -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -o juicefs .
@@ -34,6 +37,36 @@ juicefs: Makefile cmd/*.go pkg/*/*.go go.*
 juicefs.cover: Makefile cmd/*.go pkg/*/*.go go.*
 	go version
 	go build -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -cover -o juicefs .
+
+juicefs.debug: Makefile cmd/*.go pkg/*/*.go go.*
+	go version
+	go build -gcflags="all=-N -l" -ldflags="$(LDFLAGS)" -o juicefs .
+
+# Build and push the multi-arch image. Platforms are built sequentially to
+# keep peak memory use low under QEMU, then combined in a registry manifest.
+IMAGE_TAG = multi-arch-ce-$(or $(VERSION),$(shell ./juicefs version | awk '{print $$3}' | sed 's/+/-/g'))
+
+image: juicefs
+	@set -e; \
+	IMAGE=hub.i.basemind.com/storage/juicefs; \
+	TAG="$(IMAGE_TAG)"; \
+	COMMON="--progress=plain --provenance=false --sbom=false \
+		--build-arg REVISION=$(REVISION) --build-arg REVISIONDATE=$(REVISIONDATE)"; \
+	docker buildx build --platform linux/amd64 $$COMMON -t $$IMAGE:$$TAG-amd64 --push .; \
+	docker buildx build --platform linux/arm64 $$COMMON -t $$IMAGE:$$TAG-arm64 --push .; \
+	docker manifest rm $$IMAGE:$$TAG >/dev/null 2>&1 || true; \
+	docker manifest create $$IMAGE:$$TAG $$IMAGE:$$TAG-amd64 $$IMAGE:$$TAG-arm64; \
+	docker manifest annotate $$IMAGE:$$TAG $$IMAGE:$$TAG-amd64 --arch amd64; \
+	docker manifest annotate $$IMAGE:$$TAG $$IMAGE:$$TAG-arm64 --arch arm64; \
+	docker manifest push $$IMAGE:$$TAG; \
+	rclone -v --s3-no-check-bucket copy ./juicefs basemind:brain-deploy/storage/
+
+# Compatibility aliases: all image targets now build and push multi-arch.
+image-multi-arch: image
+image-multi-arch-push: image
+
+image-mc: image
+	crane copy hub.i.basemind.com/storage/juicefs:$(IMAGE_TAG) 10.138.249.18/storage/juicefs:$(IMAGE_TAG) --insecure
 
 juicefs.lite: Makefile cmd/*.go pkg/*/*.go
 	go build -tags nogateway,nowebdav,nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,nosftp,noswift,noazure,nogs,noufile,nob2,nonfs,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd,nocifs,nostorj,noqiniu,notos,noks3 \
