@@ -193,7 +193,7 @@ func fsck(ctx *cli.Context) error {
 				if _, ok := blocks[key]; !ok {
 					var objKey string
 					if format.HashPrefix {
-						objKey = fmt.Sprintf("%02X/%v/%s", s.Id%256, s.Id/1000/1000, key)
+						objKey = fmt.Sprintf("%02X/%v/%v/%s", s.Id%256, s.Id/1000/1000, s.Id/1000, key)
 					} else {
 						objKey = fmt.Sprintf("%v/%v/%s", s.Id/1000/1000, s.Id/1000, key)
 					}

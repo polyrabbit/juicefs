@@ -268,7 +268,7 @@ func CalcObjects(format meta.Format, id uint64, size, offset, length uint32) []*
 	bsize := uint32(format.BlockSize * 1024)
 	var prefix string
 	if format.HashPrefix {
-		prefix = fmt.Sprintf("%s/chunks/%02X/%v/%v", format.Name, id%256, id/1000/1000, id)
+		prefix = fmt.Sprintf("%s/chunks/%02X/%v/%v/%v", format.Name, id%256, id/1000/1000, id/1000, id) // deeper for gpfs
 	} else {
 		prefix = fmt.Sprintf("%s/chunks/%v/%v/%v", format.Name, id/1000/1000, id/1000, id)
 	}
@@ -302,6 +302,8 @@ type InfoResponse struct {
 	FLocks        []meta.FLockItem
 	Tier          object.Tier
 	RestoreStatus string
+
+	CreatedFrom string
 }
 
 type SummaryReponse struct {
@@ -555,6 +557,12 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 				info.Failed = true
 				info.Reason = err.Error()
 			}
+		}
+		var value []byte
+		if st := v.Meta.GetXattr(ctx, inode, meta.CreatedFromXattrName, &value); st != 0 && st != meta.ENOATTR {
+			logger.Warnf("getxattr inode %d key %s: %s", inode, meta.CreatedFromXattrName, st)
+		} else if len(value) > 0 {
+			info.CreatedFrom = string(value)
 		}
 		data, err := json.Marshal(info)
 		if err != nil {

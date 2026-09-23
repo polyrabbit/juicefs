@@ -63,7 +63,7 @@ func newTikvClient(addr string) (tkvClient, error) {
 	default:
 		plvl = "dpanic"
 	}
-	l, prop, _ := plog.InitLogger(&plog.Config{Level: plvl}, zap.Fields(zap.String("component", "tikv"), zap.Int("pid", os.Getpid())))
+	l, prop, _ := plog.InitLogger(&plog.Config{Level: plvl}, zap.Fields(zap.String("component", "tikv"), zap.Int("pid", os.Getpid())), pdLogOptions())
 	plog.ReplaceGlobals(l, prop)
 
 	tUrl, err := url.Parse("tikv://" + addr)
@@ -88,13 +88,13 @@ func newTikvClient(addr string) (tkvClient, error) {
 		logger.Infof("TiKV gc interval is set to %s", interval)
 	}
 
-	client, err := txnkv.NewClient(strings.Split(tUrl.Host, ","))
+	store, err := newTikvKVStore(strings.Split(tUrl.Host, ","))
 	if err != nil {
 		return nil, err
 	}
 
-	if strings.ToLower(query.Get("open-tso-follower-proxy")) == "true" {
-		if err := client.KVStore.GetPDClient().UpdateOption(pd.EnableTSOFollowerProxy, true); err != nil {
+	if strings.ToLower(query.Get("open-tso-follower-proxy")) == "true" || true { // 20260529: always enable as we have tooooo many mount pods
+		if err := store.GetPDClient().UpdateOption(pd.EnableTSOFollowerProxy, true); err != nil {
 			logger.Warnf("Failed to enable TSO Follower Proxy: %v", err)
 		} else {
 			logger.Infof("Enabling TSO Follower Proxy")
@@ -103,7 +103,7 @@ func newTikvClient(addr string) (tkvClient, error) {
 
 	if waitStr := query.Get("max-tso-batch-wait-interval"); waitStr != "" {
 		if waitDur, err := time.ParseDuration(waitStr); err == nil {
-			if err := client.KVStore.GetPDClient().UpdateOption(pd.MaxTSOBatchWaitInterval, waitDur); err != nil {
+			if err := store.GetPDClient().UpdateOption(pd.MaxTSOBatchWaitInterval, waitDur); err != nil {
 				logger.Warnf("Failed to set MaxTSOBatchWaitInterval: %v", err)
 			} else {
 				logger.Infof("Set MaxTSOBatchWaitInterval to %s", waitDur)
@@ -114,7 +114,7 @@ func newTikvClient(addr string) (tkvClient, error) {
 	}
 
 	prefix := strings.TrimLeft(tUrl.Path, "/")
-	return withPrefix(&tikvClient{client: client.KVStore, gcInterval: interval, changeLogShards: tiKVChangeLogShards(), volume: prefix}, append([]byte(prefix), 0xFD)), nil
+	return withPrefix(&tikvClient{client: store, gcInterval: interval, changeLogShards: tiKVChangeLogShards(), volume: prefix}, append([]byte(prefix), 0xFD)), nil
 }
 
 type tikvTxn struct {
@@ -133,6 +133,10 @@ func (tx *tikvTxn) get(key []byte) []byte {
 }
 
 func (tx *tikvTxn) gets(keys ...[]byte) [][]byte {
+	snap := tx.GetSnapshot()
+	snap.SetNotFillCache(true)
+	snap.SetPriority(txnutil.PriorityLow)                         // In the hope frequent large readdir won't slow down the whole cluster
+	snap.SetLoadBasedReplicaReadThreshold(500 * time.Millisecond) // tikv will reject with ServerIsBusy, and client will retry backoff
 	ret, err := tx.BatchGet(context.TODO(), keys)
 	if err != nil {
 		panic(err)
@@ -145,13 +149,18 @@ func (tx *tikvTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *tikvTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	start := time.Now()
 	it := tx.iter(begin, end, keysOnly)
-	defer it.Close()
+	// defer it.Close()
+	var handled int64
 	for it.Valid() && handler(it.Key(), it.Value()) {
 		if err := it.Next(); err != nil {
 			panic(err)
 		}
+		handled += 1
 	}
+	it.Close()
+	throttleScan(begin, end, handled, time.Since(start))
 }
 
 func (tx *tikvTxn) iter(begin, end []byte, keysOnly bool) kvIterator {
@@ -159,6 +168,8 @@ func (tx *tikvTxn) iter(begin, end []byte, keysOnly bool) kvIterator {
 	snap.SetScanBatchSize(10240)
 	snap.SetNotFillCache(true)
 	snap.SetKeyOnly(keysOnly)
+	snap.SetPriority(txnutil.PriorityLow)
+	snap.SetLoadBasedReplicaReadThreshold(500 * time.Millisecond)
 	it, err := tx.Iter(begin, end)
 	if err != nil {
 		panic(err)
@@ -197,6 +208,9 @@ func (tx *tikvTxn) incrBy(key []byte, value int64) int64 {
 }
 
 func (tx *tikvTxn) delete(key []byte) {
+	snap := tx.GetSnapshot()
+	snap.SetPriority(txnutil.PriorityLow)
+	snap.SetLoadBasedReplicaReadThreshold(500 * time.Millisecond)
 	if err := tx.Delete(key); err != nil {
 		panic(err)
 	}
@@ -317,7 +331,11 @@ func (c *tikvClient) name() string {
 }
 
 func (c *tikvClient) shouldRetry(err error) bool {
-	return strings.Contains(err.Error(), "write conflict") || strings.Contains(err.Error(), "TxnLockNotFound")
+	return strings.Contains(err.Error(), "write conflict") || strings.Contains(err.Error(), "TxnLockNotFound") ||
+		// Network and TiKV OOM failures are frequent in our environment; those are reported as undetermined.
+		// Write requests are intentionally retried because doWrite is replay-safe;
+		// other metadata replays can duplicate side effects if the first commit succeeded (God bless us).
+		tikverr.IsErrorUndetermined(err)
 }
 
 func (c *tikvClient) config(key string) interface{} {
@@ -402,6 +420,7 @@ OUT:
 		snap.SetScanBatchSize(10240)
 		snap.SetNotFillCache(true)
 		snap.SetPriority(txnutil.PriorityLow)
+		snap.SetLoadBasedReplicaReadThreshold(500 * time.Millisecond)
 		it, err := snap.Iter(start, end)
 		if err != nil {
 			return err
@@ -431,6 +450,7 @@ func (c *tikvClient) reset(prefix []byte) error {
 }
 
 func (c *tikvClient) close() error {
+	triggerPing(c.client.GetPDClient(), false)
 	return c.client.Close()
 }
 

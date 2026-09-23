@@ -30,6 +30,7 @@ import (
 	"github.com/emmansun/gmsm/sm3"
 	"github.com/emmansun/gmsm/sm4"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/pkg/errors"
 )
@@ -58,7 +59,7 @@ type Config struct {
 }
 
 func DefaultConf() *Config {
-	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 12 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: 1 * time.Second}
+	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 50 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: utils.JitterIt(time.Minute)}
 }
 
 func (c *Config) SelfCheck() {
@@ -109,7 +110,7 @@ type Format struct {
 	ChangeLogMaxAge   int64  `json:",omitempty"`
 	ChangeLogMaxLines int64  `json:",omitempty"`
 
-	//kerberos
+	// kerberos
 	KerbConf string `json:",omitempty"`
 }
 

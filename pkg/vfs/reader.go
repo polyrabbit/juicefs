@@ -80,7 +80,7 @@ type DataReader interface {
 	Invalidate(inode Ino, off, length uint64)
 }
 
-type frange struct {
+type frange struct { // absolute range within a file
 	off uint64
 	len uint64
 }
@@ -726,9 +726,14 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, 
 
 func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, syscall.Errno) {
 	if f.r.readBufferUsed() > f.r.bufferSize {
-		time.Sleep(time.Millisecond * 10)             // slow down
+		time.Sleep(time.Millisecond * 10) // slow down
+		start := time.Now()
 		for f.r.readBufferUsed() > f.r.bufferSize*2 { // readahead uses 80% of buffer, stop here to avoid OOM
 			time.Sleep(time.Millisecond * 100)
+			if time.Since(start) > time.Minute*5 {
+				logger.Warnf("Read buffer used %s, waited for %s", humanize.IBytes(uint64(f.r.readBufferUsed())), time.Since(start))
+				start = time.Now()
+			}
 		}
 	}
 	f.Lock()

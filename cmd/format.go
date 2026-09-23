@@ -92,6 +92,7 @@ Details: https://juicefs.com/docs/community/quick_start_guide`,
 				&cli.BoolFlag{
 					Name:  "no-update",
 					Usage: "don't update existing volume",
+					Value: true,
 				},
 			}),
 	}
@@ -153,7 +154,7 @@ func formatFlags() []cli.Flag {
 	return addCategories("DATA FORMAT", []cli.Flag{
 		&cli.StringFlag{
 			Name:  "block-size",
-			Value: "4M",
+			Value: "8M", // our oss has a high latency, so we use a larger block-size to reduce number of requests to increase throughput
 			Usage: "size of block in KiB",
 		},
 		&cli.StringFlag{
@@ -173,6 +174,7 @@ func formatFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "hash-prefix",
 			Usage: "add a hash prefix to name of objects",
+			Value: true, // round-robin to create files in different directories to avoid contention in the same directory
 		},
 		&cli.IntFlag{
 			Name:  "shards",
@@ -186,10 +188,12 @@ func formatManagementFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "capacity",
 			Usage: "hard quota of the volume limiting its usage of space in GiB",
+			Value: "1P",
 		},
 		&cli.Uint64Flag{
 			Name:  "inodes",
 			Usage: "hard quota of the volume limiting its number of inodes",
+			Value: 100_000_000,
 		},
 		&cli.IntFlag{
 			Name:  "trash-days",
@@ -388,7 +392,10 @@ func test(ctx context.Context, store object.ObjectStorage) error {
 		time.Sleep(time.Second * time.Duration(i*3+1))
 	}
 	if err == nil {
-		_ = store.Delete(ctx, "testing/")
+		errDel := store.Delete(ctx, "testing/")
+		if strings.Contains(store.String(), ".aliyuncs.com") {
+			err = errDel // I need delete permission when running on Aliyun OSS
+		}
 	}
 	return err
 }

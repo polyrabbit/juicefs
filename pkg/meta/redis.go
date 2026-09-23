@@ -275,6 +275,7 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 			}
 			rdb = redis.NewClusterClient(&copt)
 			prefix = fmt.Sprintf("{%d}", opt.DB)
+			utils.BatchStartPing(copt.Addrs, "redis")
 		}
 	}
 
@@ -300,6 +301,9 @@ func (m *redisMeta) Shutdown() error {
 	if m.cache != nil {
 		m.cache.close()
 		m.cache = nil
+	}
+	if cc, ok := m.rdb.(*redis.ClusterClient); ok {
+		utils.BatchStopPing(cc.Options().Addrs)
 	}
 	return m.rdb.Close()
 }

@@ -75,7 +75,7 @@ func SetIOFlusher() {
 	if errors.Is(err, unix.EPERM) {
 		logger.Warn("CAP_SYS_RESOURCE is needed for PR_SET_IO_FLUSHER")
 	} else if errors.Is(err, unix.EINVAL) {
-		logger.Info("PR_SET_IO_FLUSHER, which is introduced by Linux 5.6, is not supported by the running kernel")
+		// logger.Info("PR_SET_IO_FLUSHER, which is introduced by Linux 5.6, is not supported by the running kernel")
 	}
 }
 

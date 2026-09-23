@@ -48,7 +48,7 @@ $ juicefs rmr /mnt/jfs/foo`,
 				Name:    "threads",
 				Aliases: []string{"p"},
 				Value:   50,
-				Usage:   "number of threads for delete jobs (max 255)",
+				Usage:   "number of threads for delete jobs (max 100)",
 			},
 		},
 	}
@@ -78,8 +78,9 @@ func rmr(ctx *cli.Context) error {
 	if numThreads <= 0 {
 		numThreads = meta.RmrDefaultThreads
 	}
-	if numThreads > 255 {
-		numThreads = 255
+	if numThreads > 100 {
+		logger.Infof("Threads number %d too large, auto clamp to 100", numThreads)
+		numThreads = 100
 	}
 	if ctx.Bool("skip-trash") {
 		if runtime.GOOS != "windows" && os.Getuid() != 0 {

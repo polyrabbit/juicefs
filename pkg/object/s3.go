@@ -252,7 +252,7 @@ func (s *s3client) Delete(ctx context.Context, key string, getters ...AttrGetter
 		if errors.As(err, &re) {
 			attrs.SetRequestID(re.ServiceRequestID())
 		}
-		if strings.Contains(err.Error(), "NoSuchKey") {
+		if strings.Contains(err.Error(), "NoSuchKey") || strings.Contains(err.Error(), "NoSuchBucket") { // User may manually delete OSS bucket
 			err = nil
 		}
 	} else {
@@ -532,6 +532,7 @@ func newS3(endpoint, accessKey, secretKey, token string) (ObjectStorage, error) 
 			endpoint = fmt.Sprintf("https://%s", endpoint)
 		}
 	}
+	endpoint = strings.Replace(endpoint, "s3://", "http://", 1) // damn it, brainpp hardcoded s3:// prefix
 	endpoint = strings.Trim(endpoint, "/")
 	uri, err := url.ParseRequestURI(endpoint)
 	if err != nil {

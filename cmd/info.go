@@ -152,6 +152,9 @@ func info(ctx *cli.Context) error {
 		fmt.Printf("   dirs: %d\n", resp.Summary.Dirs)
 		fmt.Printf(" length: %s\n", utils.FormatBytes(resp.Summary.Length))
 		fmt.Printf("   size: %s\n", utils.FormatBytes(resp.Summary.Size))
+		if resp.CreatedFrom != "" {
+			fmt.Printf(" create: %s\n", resp.CreatedFrom)
+		}
 		switch len(resp.Paths) {
 		case 0:
 			fmt.Printf("   path: %s\n", "unknown")

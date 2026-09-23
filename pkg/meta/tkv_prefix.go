@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -140,5 +141,8 @@ func (c *prefixClient) scanLogRange(m *kvMeta, tx *kvTxn, beginID, endID uint64,
 }
 
 func withPrefix(client tkvClient, prefix []byte) tkvClient {
+	if bytes.Equal(prefix, []byte{0xFD}) {
+		logger.Warnf("Got an empty kv prefix?")
+	}
 	return &prefixClient{client, prefix}
 }

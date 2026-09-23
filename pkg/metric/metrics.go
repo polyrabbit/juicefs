@@ -62,6 +62,7 @@ func UpdateMetrics(registerer prometheus.Registerer) {
 	registerer.MustRegister(cpu)
 	registerer.MustRegister(memory)
 	registerer.MustRegister(uptime)
+	utils.RegisterMetrics(registerer)
 }
 
 func RegisterToConsul(consulAddr, metricsAddr string, metadata map[string]string) {

@@ -48,7 +48,7 @@ func (s *Semver) String() string {
 	if strings.Contains(s.build, "Format") {
 		s.build = "unknown"
 	}
-	return fmt.Sprintf("%d.%d.%d%s+%s", s.major, s.minor, s.patch, pr, s.build)
+	return fmt.Sprintf("%d.%d.%d%s+%s", s.major, s.minor, s.patch, "-step", s.build)
 }
 
 func Version() string {

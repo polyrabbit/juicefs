@@ -329,9 +329,9 @@ type Entry struct {
 // Multiple slices could be combined together as a chunk.
 type Slice struct {
 	Id   uint64
-	Size uint32
-	Off  uint32
-	Len  uint32
+	Size uint32 // slice size
+	Off  uint32 // always 0
+	Len  uint32 // slice size, should equal `Size`
 }
 
 // Summary represents the total number of files/directories and
@@ -677,7 +677,8 @@ func NewClient(uri string, conf *Config) Meta {
 			logger.Fatal(err.Error())
 		}
 	}
-	logger.Infof("Meta address: %s", utils.RemovePassword(uri))
+	// CSI outputs juicefs stdout/stderr to users, we shall not expose tikv addrs to users
+	// logger.Infof("Meta address: %s", utils.RemovePassword(uri))
 	f, ok := metaDrivers[driver]
 	if !ok {
 		logger.Fatalf("Invalid meta driver: %s", driver)

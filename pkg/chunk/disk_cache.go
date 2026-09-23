@@ -146,7 +146,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 	if config.Writeback {
 		c.state = newDCState(dcUnchanged, c)
 	} else {
-		c.state = newDCState(dcNormal, c)
+		c.state = newDCState(dcUnchanged, c)
 	}
 
 	c.createDir(c.dir)
@@ -157,7 +157,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 	logger.Infof("Disk cache (%s): used ratio - [space %s%%, inode %s%%]",
 		c.dir, humanize.FtoaWithDigits(float64((1-usage.br)*100), 1), humanize.FtoaWithDigits(float64((1-usage.fr)*100), 1))
 
-	c.setLimitByFreeRatio(usage, c.freeRatio)
+	// c.setLimitByFreeRatio(usage, c.freeRatio)
 
 	c.createLockFile()
 	go c.checkLockFile()
@@ -231,7 +231,7 @@ func (cache *cacheStore) createLockFile() {
 func (cache *cacheStore) checkLockFile() {
 	lockfile := cache.lockFilePath()
 	for cache.available() {
-		time.Sleep(time.Second * 10)
+		time.Sleep(time.Hour)
 		if err := cache.statFile(lockfile); err != nil && os.IsNotExist(err) {
 			logger.Infof("lockfile %s is lost, cache device maybe broken", lockfile)
 			if inRootVolume(cache.dir) && cache.freeRatio < 0.2 {
@@ -818,7 +818,7 @@ func (cache *cacheStore) getCacheKey(key string) cacheKey {
 
 func (cache *cacheStore) getPathFromKey(k cacheKey) string {
 	if cache.hashPrefix {
-		return fmt.Sprintf("chunks/%02X/%v/%v_%v_%v", k.id%256, k.id/1000/1000, k.id, k.indx, k.size)
+		return fmt.Sprintf("chunks/%02X/%v/%v/%v_%v_%v", k.id%256, k.id/1000/1000, k.id/1000, k.id, k.indx, k.size)
 	} else {
 		return fmt.Sprintf("chunks/%v/%v/%v_%v_%v", k.id/1000/1000, k.id/1000, k.id, k.indx, k.size)
 	}
@@ -1246,7 +1246,7 @@ func (cache *cacheStore) scanCached(fast bool) {
 	cache.Unlock()
 }
 
-var pathReg, _ = regexp.Compile(`^chunks/((\d+)|([0-9a-fA-F]{2}))/\d+/\d+_\d+_\d+$`)
+var pathReg = regexp.MustCompile(`^chunks/(\w{2}/)?\d+/\d+/\d+_\d+_\d+$`)
 
 func (cache *cacheStore) scanStaging() {
 	if cache.uploader == nil {

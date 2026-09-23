@@ -95,7 +95,7 @@ func (m *kvMeta) Flock(ctx Context, inode Ino, owner uint64, ltype uint32, block
 			break
 		}
 		if ltype == F_WRLCK {
-			time.Sleep(time.Millisecond * 1)
+			time.Sleep(time.Millisecond * 50) // avoid too many conflicts
 		} else {
 			time.Sleep(time.Millisecond * 10)
 		}
@@ -224,9 +224,9 @@ func (m *kvMeta) Setlk(ctx Context, inode Ino, owner uint64, block bool, ltype u
 			break
 		}
 		if ltype == F_WRLCK {
-			time.Sleep(time.Millisecond * 1)
+			time.Sleep(time.Millisecond * 20) // more delay to reduce txn qps
 		} else {
-			time.Sleep(time.Millisecond * 10)
+			time.Sleep(time.Millisecond * 40)
 		}
 		if ctx.Canceled() {
 			return syscall.EINTR

@@ -39,7 +39,8 @@ import (
 )
 
 const chunkSize = 1 << 26 // 64M
-const pageSize = 1 << 16  // 64K
+// const pageSize = 1 << 16  // 64K
+const pageSize = 8 << 20 // 8M, avoid alloc in `chunk.(*wSlice).WriteAt` and copy in `chunk.(*wSlice).upload.func1`
 const SlowRequest = time.Second * time.Duration(10)
 
 var logger = utils.GetLogger("juicefs")
@@ -54,7 +55,7 @@ type pendingItem struct {
 // slice for read and remove
 type rSlice struct {
 	id     uint64
-	length int
+	length int // slice size
 	store  *cachedStore
 }
 
@@ -72,7 +73,7 @@ func (s *rSlice) blockSize(indx int) int {
 
 func (s *rSlice) key(indx int) string {
 	if s.store.conf.HashPrefix {
-		return fmt.Sprintf("chunks/%02X/%v/%v_%v_%v", s.id%256, s.id/1000/1000, s.id, indx, s.blockSize(indx))
+		return fmt.Sprintf("chunks/%02X/%v/%v/%v_%v_%v", s.id%256, s.id/1000/1000, s.id/1000, s.id, indx, s.blockSize(indx)) // deeper for gpfs
 	}
 	return fmt.Sprintf("chunks/%v/%v/%v_%v_%v", s.id/1000/1000, s.id/1000, s.id, indx, s.blockSize(indx))
 }
@@ -252,7 +253,7 @@ func (s *rSlice) Remove() error {
 
 var pagePool = make(chan *Page, 128)
 
-func allocPage(sz int) *Page {
+func allocPage(sz int) *Page { // only used for writing small **pages**
 	if sz != pageSize {
 		return NewOffPage(sz)
 	}
@@ -264,7 +265,7 @@ func allocPage(sz int) *Page {
 	}
 }
 
-func freePage(p *Page) {
+func freePage(p *Page) { // only used for writing small **pages**
 	if cap(p.Data) != pageSize {
 		p.Release()
 		return
@@ -436,7 +437,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		if err = store.put(ctx, key, buf); err == nil {
 			break
 		}
-		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
+		logger.Warnf("Upload %s: %s (try %d)", key, err, try+1)
 	}
 	if err != nil && try >= max {
 		err = fmt.Errorf("(max tries) upload block %s: %s (after %d tries)", key, err, try)
@@ -1074,6 +1075,10 @@ func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
 	if reg == nil {
 		return
 	}
+	cacheRoot := store.conf.CacheDir
+	if strings.HasPrefix(cacheRoot, "/") {
+		cacheRoot = filepath.Dir(cacheRoot) // Get rid of long UUID if it's not memory
+	}
 	reg.MustRegister(store.cacheHits)
 	reg.MustRegister(store.cacheHitBytes)
 	reg.MustRegister(store.cacheMiss)
@@ -1086,8 +1091,9 @@ func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(store.stageBlockErrors)
 	reg.MustRegister(prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
-			Name: "blockcache_blocks",
-			Help: "number of cached blocks",
+			Name:        "blockcache_blocks",
+			Help:        "number of cached blocks",
+			ConstLabels: prometheus.Labels{"cache_dir": cacheRoot},
 		},
 		func() float64 {
 			cnt, _ := store.bcache.stats()
@@ -1095,8 +1101,9 @@ func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
 		}))
 	reg.MustRegister(prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
-			Name: "blockcache_bytes",
-			Help: "number of cached bytes",
+			Name:        "blockcache_bytes",
+			Help:        "number of cached bytes",
+			ConstLabels: prometheus.Labels{"cache_dir": cacheRoot}, // Should use nvme on GPU machines
 		},
 		func() float64 {
 			_, used := store.bcache.stats()

@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/juicedata/juicefs/pkg/chunk"
 
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -190,7 +191,7 @@ func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string
 	} else if action == EvictCache && c.meta.GetRemoteCacheProvider() == nil {
 		c.meta.OfflineCacheProvider(evicedInodes...) // to run just once
 	}
-	logger.Infof("%s %d paths in %s", action, len(paths), time.Since(start))
+	logger.Infof("%s %s (%s) in %s", action, strings.Join(paths, ","), humanize.IBytes(resp.TotalBytes), time.Since(start))
 }
 
 func sendFile(ctx meta.Context, todo chan _file, f _file) error {

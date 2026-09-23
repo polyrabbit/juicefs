@@ -141,6 +141,7 @@ func dialRandom(ctx context.Context, dialer *net.Dialer, network string, ips []n
 		}
 		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
+			setTCPSocketBuffer(conn)
 			return conn, nil
 		}
 		lastErr = err
@@ -154,9 +155,9 @@ func init() {
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			TLSHandshakeTimeout:   time.Second * 20,
-			ResponseHeaderTimeout: time.Second * 30,
+			ResponseHeaderTimeout: time.Minute * 2, // align with `get-timeout`, mcold index is so slow
 			IdleConnTimeout:       time.Second * 300,
-			MaxIdleConnsPerHost:   500,
+			MaxIdleConnsPerHost:   100,
 			ReadBufferSize:        32 << 10,
 			WriteBufferSize:       32 << 10,
 			DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
@@ -181,6 +182,21 @@ func init() {
 			TLSClientConfig:    &tls.Config{},
 		},
 		Timeout: time.Hour,
+	}
+}
+
+func setTCPSocketBuffer(conn net.Conn) {
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		logger.Warnf("http net conn is not tcp connection?")
+		return
+	}
+	const tcpSocketBuffer = 4 << 20
+	if err := tcp.SetReadBuffer(tcpSocketBuffer); err != nil {
+		logger.Warnf("Set TCP receive buffer to %d: %s", tcpSocketBuffer, err)
+	}
+	if err := tcp.SetWriteBuffer(tcpSocketBuffer); err != nil {
+		logger.Warnf("Set TCP send buffer to %d: %s", tcpSocketBuffer, err)
 	}
 }
 

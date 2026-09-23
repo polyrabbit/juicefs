@@ -116,12 +116,12 @@ func storageFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "get-timeout",
-			Value: "60s",
+			Value: "2m",
 			Usage: "the timeout to download an object",
 		},
 		&cli.StringFlag{
 			Name:  "put-timeout",
-			Value: "60s",
+			Value: "5m", // Our oss is quite slow sometimes, larger timeout to reduce request burden
 			Usage: "the timeout to upload an object",
 		},
 		&cli.IntFlag{
@@ -146,7 +146,7 @@ func storageFlags() []cli.Flag {
 		},
 		&cli.IntFlag{
 			Name:  "max-deletes",
-			Value: 10,
+			Value: 100, // slow to delete on large throughput volumes
 			Usage: "number of threads to delete objects",
 		},
 		&cli.StringFlag{
@@ -161,6 +161,7 @@ func storageFlags() []cli.Flag {
 			Name: "check-storage",
 			// AK/SK should have been checked before creating volume, here checks client access to the storage
 			Usage: "test storage before mounting to expose access issues early",
+			Value: true,
 		},
 	})
 }
@@ -196,7 +197,7 @@ func dataCacheFlags() []cli.Flag {
 	return addCategories("DATA CACHE", []cli.Flag{
 		&cli.StringFlag{
 			Name:  "buffer-size",
-			Value: "300M",
+			Value: "5G", // some user use rclone to write data with `--transfer 128 --multi-thread-streams=4(default)`, so we need 128*4*8(block_size) = 4G buffer to satisfy them
 			Usage: "total read/write buffering in MiB",
 		},
 		&cli.StringFlag{
@@ -258,17 +259,17 @@ func dataCacheFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "cache-size",
-			Value: "100G",
+			Value: "200T", // should be enough two-day usage
 			Usage: "size of cached object for read in MiB",
 		},
 		&cli.Int64Flag{
 			Name:  "cache-items",
-			Value: 0,
+			Value: 50_000_000, // scanning too many files increases slab usage(xfs_inode) in page cache, and causes OOM on cgroup v1
 			Usage: "max number of cached items (0 will be automatically calculated based on the `free‑space‑ratio`.)",
 		},
 		&cli.Float64Flag{
 			Name:  "free-space-ratio",
-			Value: 0.1,
+			Value: 0.5,
 			Usage: "min free space (ratio)",
 		},
 		&cli.BoolFlag{
@@ -278,15 +279,16 @@ func dataCacheFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "cache-large-write",
 			Usage: "cache full blocks after uploading",
+			Value: true, // cache everything, we have a good LRU algo to handle them
 		},
 		&cli.StringFlag{
 			Name:  "verify-cache-checksum",
-			Value: "extend",
+			Value: "full",
 			Usage: "checksum level (none, full, shrink, extend)",
 		},
 		&cli.StringFlag{
 			Name:  "cache-eviction",
-			Value: chunk.Eviction2Random,
+			Value: chunk.EvictionLRU,
 			Usage: fmt.Sprintf("cache eviction policy [%s, %s, %s]", chunk.EvictionNone, chunk.Eviction2Random, chunk.EvictionLRU),
 		},
 		&cli.StringFlag{
@@ -296,7 +298,7 @@ func dataCacheFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "cache-expire",
-			Value: "0s",
+			Value: "3d",
 			Usage: "cached blocks not accessed for longer than this option will be automatically evicted (0 means never)",
 		},
 	})
@@ -310,16 +312,17 @@ func metaFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "backup-meta",
-			Value: "1h",
+			Value: "24h",
 			Usage: "interval to automatically backup metadata in the object storage (0 means disable backup)",
 		},
 		&cli.BoolFlag{
 			Name:  "backup-skip-trash",
+			Value: true,
 			Usage: "skip files in trash when backup metadata",
 		},
 		&cli.StringFlag{
 			Name:  "heartbeat",
-			Value: "12s",
+			Value: "50s", // to tolerate 2 minutes(24*5) gap between clients; 20251114: longer heartbeat as we have too many clients now
 			Usage: "interval to send heartbeat; it's recommended that all clients use the same heartbeat value",
 		},
 		&cli.BoolFlag{
@@ -332,18 +335,18 @@ func metaFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "atime-mode",
-			Value: "noatime",
+			Value: "relatime",
 			Usage: "when to update atime, supported mode includes: noatime, relatime, strictatime",
 		},
 		&cli.IntFlag{
 			Name:  "skip-dir-nlink",
-			Value: 20,
+			Value: 2, // Reduce conflict of rename, case: spark two-phase commit
 			Usage: "number of retries after which the update of directory nlink will be skipped (used for tkv only, 0 means never)",
 		},
 		&cli.StringFlag{
 			Name:  "skip-dir-mtime",
-			Value: "100ms",
 			Usage: "skip updating attribute of a directory if the mtime difference is smaller than this value",
+			Value: "1s", // Reduce conflict, but shouldn't be too long, as it causes stale mtime, which `readdir-cache` depends on
 		},
 		&cli.BoolFlag{
 			Name:  "sort-dir",
@@ -351,7 +354,7 @@ func metaFlags() []cli.Flag {
 		},
 		&cli.BoolFlag{
 			Name:  "fast-statfs",
-			Value: false,
+			Value: true,
 			Usage: "Use local counters for statfs instead of querying metadata service",
 		},
 		&cli.StringFlag{
@@ -374,7 +377,7 @@ func shareInfoFlags() []cli.Flag {
 	return addCategories("METRICS", []cli.Flag{
 		&cli.StringFlag{
 			Name:  "metrics",
-			Value: "127.0.0.1:9567",
+			Value: "0.0.0.0:9567",
 			Usage: "address to export metrics",
 		},
 		&cli.StringFlag{
@@ -389,6 +392,7 @@ func shareInfoFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "no-usage-report",
 			Usage: "do not send usage report",
+			Value: true,
 		},
 	})
 }
@@ -397,17 +401,17 @@ func metaCacheFlags(defaultEntryCache float64) []cli.Flag {
 	return addCategories("META CACHE", []cli.Flag{
 		&cli.StringFlag{
 			Name:  "attr-cache",
-			Value: "1.0s",
+			Value: "20.0s", // to reduce getattr and readdir requests (ckpt users rely on readdir to discover new ckpts, so it can't be too long)
 			Usage: "attributes cache timeout",
 		},
 		&cli.StringFlag{
 			Name:  "entry-cache",
-			Value: fmt.Sprintf("%.1fs", defaultEntryCache),
+			Value: fmt.Sprintf("%.1fs", defaultEntryCache), // 5min to reduce lookup requests
 			Usage: "file entry cache timeout",
 		},
 		&cli.StringFlag{
 			Name:  "dir-entry-cache",
-			Value: "1.0s",
+			Value: "300.0s", // 5min to reduce lookup requests
 			Usage: "dir entry cache timeout",
 		},
 		&cli.StringFlag{
@@ -415,18 +419,19 @@ func metaCacheFlags(defaultEntryCache float64) []cli.Flag {
 			Value: "180s", // if enabled, when `mkdir -p` on two nodes within `cache-timeout`, they will both return `File exists`, because kernel won't invalidate previous negative lookup
 			Usage: "cache timeout for negative entry lookups",
 		},
-		&cli.BoolFlag{
+		&cli.BoolFlag{ // only be called when mtime of the dir is updated
 			Name:  "readdir-cache",
 			Usage: "enable kernel caching of readdir entries, with timeout controlled by attr-cache flag (require linux kernel 4.20+)",
+			Value: true,
 		},
 		&cli.StringFlag{
 			Name:  "open-cache",
-			Value: "0s",
+			Value: "20s", // some users edit code in WS and hope to see the edit in another worker quickly
 			Usage: "The cache time to reuse open file without checking update (0 means disable this feature)",
 		},
 		&cli.Uint64Flag{
 			Name:  "open-cache-limit",
-			Value: 10000,
+			Value: 1000000, // mc's dataset has too many small files
 			Usage: "max number of open files to cache (soft limit, 0 means unlimited)",
 		},
 	})

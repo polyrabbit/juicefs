@@ -143,7 +143,7 @@ $ export MINIO_ROOT_PASSWORD=12345678
 $ juicefs gateway redis://localhost localhost:9000
 
 Details: https://juicefs.com/docs/community/s3_gateway`,
-		Flags: expandFlags(selfFlags, clientFlags(0), shareInfoFlags()),
+		Flags: expandFlags(selfFlags, clientFlags(300.0), shareInfoFlags()),
 	}
 }
 

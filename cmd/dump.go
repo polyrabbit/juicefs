@@ -63,6 +63,7 @@ Details: https://juicefs.com/docs/community/metadata_dump_load`,
 			&cli.BoolFlag{
 				Name:  "keep-secret-key",
 				Usage: "keep secret keys intact (WARNING: Be careful as they may be leaked)",
+				Value: true,
 			},
 			&cli.IntFlag{
 				Name:  "threads",

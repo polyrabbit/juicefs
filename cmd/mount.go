@@ -79,7 +79,7 @@ $ juicefs mount redis://localhost /mnt/jfs -d --read-only
 
 # Disable metadata backup
 $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
-		Flags: expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()),
+		Flags: expandFlags(mountFlags(), clientFlags(300.0), shareInfoFlags()),
 	}
 }
 
@@ -118,7 +118,7 @@ func exposeMetrics(c *cli.Context, registerer prometheus.Registerer, gatherers p
 	if err != nil {
 		// Don't try other ports on metrics set but listen failed
 		if c.IsSet("metrics") {
-			logger.Errorf("listen on %q:%q failed: %v", ip, port, err)
+			panic(fmt.Errorf("listen on %q:%q failed: %v", ip, port, err))
 			return ""
 		}
 		// Listen port on 0 will auto listen on a free port
@@ -414,7 +414,7 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		OSCache:           os.Getenv("JFS_DROP_OSCACHE") == "",
 		AutoCreate:        true,
 	}
-	if c.IsSet("max-readahead") {
+	if c.String("max-readahead") != "" {
 		chunkConf.Readahead = int(utils.ParseBytes(c, "max-readahead", 'M'))
 	} else {
 		chunkConf.Readahead = 8 * chunkConf.BlockSize
@@ -556,6 +556,7 @@ func mount(c *cli.Context) error {
 	addr := c.Args().Get(0)
 	removePassword(addr)
 	mp := c.Args().Get(1)
+	start := time.Now()
 
 	stage := getDaemonStage()
 	if stage < 0 || stage > 2 {
@@ -609,6 +610,7 @@ func mount(c *cli.Context) error {
 	// stage 2: need the volume name to check if it's already mounted
 	// stage 3: the real service process
 	if stage != 1 {
+		utils.EnablePing = true // only enable for mount processes
 		metaCli = meta.NewClient(addr, metaConf)
 		format, err = metaCli.Load(true)
 		if err != nil {
@@ -706,6 +708,6 @@ func mount(c *cli.Context) error {
 	}
 	err = metaCli.CloseSession()
 	object.Shutdown(blob)
-	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
+	logger.Infof("The juicefs mount process exit successfully, uptime: %s, mountpoint: %q", time.Since(start), metaConf.MountPoint)
 	return err
 }

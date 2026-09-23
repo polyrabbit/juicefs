@@ -40,7 +40,6 @@ import (
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	tikverr "github.com/tikv/client-go/v2/error"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -799,16 +798,16 @@ func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 	}
 
 	// check clients with version before 1.0-beta3 as well
-	vals, err = m.scanValues(ctx, m.fmtKey("SH"), limit, func(k, v []byte) bool {
-		return m.parseInt64(v) < time.Now().Add(time.Minute*-5).Unix()
-	})
-	if err != nil {
-		logger.Errorf("Scan stale legacy sessions: %s", err)
-		return sids, nil
-	}
-	for k := range vals {
-		sids = append(sids, m.parseSid(k))
-	}
+	// vals, err = m.scanValues(ctx, m.fmtKey("SH"), limit, func(k, v []byte) bool {
+	// 	return m.parseInt64(v) < time.Now().Add(time.Minute*-5).Unix()
+	// })
+	// if err != nil {
+	// 	logger.Errorf("Scan stale legacy sessions: %s", err)
+	// 	return sids, nil
+	// }
+	// for k := range vals {
+	// 	sids = append(sids, m.parseSid(k))
+	// }
 	return sids, nil
 }
 
@@ -1141,9 +1140,9 @@ func (m *kvMeta) txn(ctx Context, f func(tx *kvTxn) error, inodes ...Ino) error 
 			m.txRestart.WithLabelValues(method.name(ctx)).Add(1)
 			logger.Debugf("Transaction failed, restart it (tried %d): %s", i+1, err)
 			lastErr = err
-			time.Sleep(time.Millisecond * time.Duration(rand.Int()%((i+1)*(i+1))))
+			time.Sleep(time.Millisecond * time.Duration(rand.Intn(max(20, (i+1)*(i+1)*(i+1))))) // we just have toooo many clients
 			continue
-		} else if err == nil && i > 1 {
+		} else if err == nil && i > 1 { // decode inode by "import struct; struct.unpack('<Q', b'\322&\364\006\000\000\000\000')"
 			logger.Warnf("Transaction succeeded after %d tries (%s), inodes: %v, method: %s, error: %s", i+1, time.Since(start), inodes, method.name(ctx), lastErr)
 		}
 		return err
@@ -1206,6 +1205,7 @@ func (m *kvMeta) deleteKeys(keys ...[]byte) error {
 }
 
 func (m *kvMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, attr *Attr) syscall.Errno {
+	throttleLookup(parent, name)
 	return errno(m.client.simpleTxn(ctx, func(tx *kvTxn) error {
 		buf := tx.get(m.entryKey(parent, name))
 		if buf == nil {
@@ -1232,6 +1232,7 @@ func (m *kvMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, attr
 }
 
 func (m *kvMeta) doGetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno {
+	throttleGetAttr(inode)
 	return errno(m.client.simpleTxn(ctx, func(tx *kvTxn) error {
 		val := tx.get(m.inodeKey(inode))
 		if val == nil {
@@ -1253,9 +1254,9 @@ func (m *kvMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode ui
 		if oldAttr != nil {
 			*oldAttr = cur
 		}
-		if cur.Parent > TrashInode {
-			return syscall.EPERM
-		}
+		// if cur.Parent > TrashInode { // when file is deleted(moved to trash) by another node, we still allow editing it to avoid confusion to algorithm-bros.
+		// 	return syscall.EPERM
+		// }
 		now := time.Now()
 
 		rule, err := m.getACL(tx, cur.AccessACL)
@@ -1295,7 +1296,7 @@ func (m *kvMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, 
 		}
 		t := Attr{}
 		m.parseAttr(a, &t)
-		if t.Typ != TypeFile || t.Flags&(FlagImmutable|t.Flags&FlagAppend) != 0 || (flags == 0 && t.Parent > TrashInode) {
+		if t.Typ != TypeFile || t.Flags&(FlagImmutable|t.Flags&FlagAppend) != 0 { // || (flags == 0 && t.Parent > TrashInode) {
 			return syscall.EPERM
 		}
 		if !skipPermCheck {
@@ -1445,6 +1446,12 @@ func (m *kvMeta) doReadlink(ctx Context, inode Ino, noatime bool) (atime int64, 
 	return
 }
 
+func (m *kvMeta) dirMtimeNeedsUpdate(attr *Attr, now time.Time, retry int) bool {
+	// Slow commits can keep mtime stale despite the growing update interval.
+	return (m.conf.SkipDirNlink <= 0 || retry < m.conf.SkipDirNlink) &&
+		now.Sub(time.Unix(attr.Mtime, int64(attr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(retry+1)
+}
+
 func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno {
 	return errno(m.txn(ctx, func(tx *kvTxn) error {
 		var pattr Attr
@@ -1542,7 +1549,7 @@ func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 					logger.Warnf("Skip updating nlink of directory %d to reduce conflict", parent)
 				}
 			}
-			if updateParent || now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+			if updateParent || m.dirMtimeNeedsUpdate(&pattr, now, tx.retry) {
 				pattr.Mtime = now.Unix()
 				pattr.Mtimensec = uint32(now.Nanosecond())
 				pattr.Ctime = now.Unix()
@@ -1558,6 +1565,9 @@ func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 		attr.Ctimensec = uint32(now.Nanosecond())
 		attr.Gid = ihGid
 		attr.Mode = m.inheritMode(ctx, _type, pattr.Gid, pattr.Mode, attr.Mode)
+
+		xattrKey := m.xattrKey(*inode, CreatedFromXattrName)
+		tx.set(xattrKey, myHost)
 
 		tx.set(m.entryKey(parent, name), m.packEntry(_type, *inode))
 		if updateParent {
@@ -1664,7 +1674,7 @@ func (m *kvMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 
 		defer func() { m.of.InvalidateChunk(inode, invalidateAttrOnly) }()
 		var updateParent bool
-		if !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+		if !parent.IsTrash() && m.dirMtimeNeedsUpdate(&pattr, now, tx.retry) {
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -1686,6 +1696,9 @@ func (m *kvMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 				tx.set(m.entryKey(trash, m.trashEntry(parent, inode, name)), buf)
 				if attr.Parent == 0 {
 					tx.incrBy(m.parentKey(inode, trash), 1)
+				}
+				if m.attachDeleteSource(ctx, tx, inode, "unlink") {
+					return syscall.EPERM
 				}
 			}
 			if attr.Parent == 0 {
@@ -1920,7 +1933,7 @@ func (m *kvMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 			}
 
 			var updateParent bool
-			if !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+			if !parent.IsTrash() && m.dirMtimeNeedsUpdate(&pattr, now, tx.retry) {
 				pattr.Mtime = now.Unix()
 				pattr.Mtimensec = uint32(now.Nanosecond())
 				pattr.Ctime = now.Unix()
@@ -2127,7 +2140,7 @@ func (m *kvMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, oldA
 		} else {
 			logger.Warnf("Skip updating nlink of directory %d to reduce conflict", parent)
 		}
-		if updateParent || now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+		if updateParent || m.dirMtimeNeedsUpdate(&pattr, now, tx.retry) {
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -2146,6 +2159,9 @@ func (m *kvMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, oldA
 		if trash > 0 {
 			tx.set(m.inodeKey(inode), m.marshal(&attr))
 			tx.set(m.entryKey(trash, m.trashEntry(parent, inode, name)), buf)
+			// if m.attachDeleteSource(ctx, tx, inode, "rmdir") {
+			// 	return syscall.EPERM
+			// }
 		} else {
 			tx.delete(m.inodeKey(inode))
 			tx.deleteKeys(m.xattrKey(inode, ""))
@@ -2293,7 +2309,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 						return syscall.ENOTEMPTY
 					}
 					dattr.Nlink--
-					dupdate = true
+					dupdate = m.conf.SkipDirNlink <= 0 || tx.retry < m.conf.SkipDirNlink
 					if trash > 0 {
 						tattr.Parent = trash
 					}
@@ -2335,14 +2351,14 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				iattr.Parent = parentDst
 			}
 		}
-		if supdate || now.Sub(time.Unix(sattr.Mtime, int64(sattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+		if supdate || m.dirMtimeNeedsUpdate(&sattr, now, tx.retry) {
 			sattr.Mtime = now.Unix()
 			sattr.Mtimensec = uint32(now.Nanosecond())
 			sattr.Ctime = now.Unix()
 			sattr.Ctimensec = uint32(now.Nanosecond())
 			supdate = true
 		}
-		if dupdate || now.Sub(time.Unix(dattr.Mtime, int64(dattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+		if dupdate || m.dirMtimeNeedsUpdate(&dattr, now, tx.retry) {
 			dattr.Mtime = now.Unix()
 			dattr.Mtimensec = uint32(now.Nanosecond())
 			dattr.Ctime = now.Unix()
@@ -2382,6 +2398,9 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 					if tattr.Parent == 0 {
 						tx.incrBy(m.parentKey(dino, trash), 1)
 						tx.incrBy(m.parentKey(dino, parentDst), -1)
+					}
+					if m.attachDeleteSource(ctx, tx, dino, "rename") {
+						return syscall.EPERM
 					}
 				} else if dtyp != TypeDirectory && tattr.Nlink > 0 {
 					tx.set(m.inodeKey(dino), m.marshal(&tattr))
@@ -2487,7 +2506,7 @@ func (m *kvMeta) doLink(ctx Context, inode, parent Ino, name string, attr *Attr)
 
 		var updateParent bool
 		now := time.Now()
-		if now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime*time.Duration(tx.retry+1) {
+		if m.dirMtimeNeedsUpdate(&pattr, now, tx.retry) {
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -2520,6 +2539,7 @@ func (m *kvMeta) fillAttr(entries []*Entry) (err error) {
 	if len(entries) == 0 {
 		return nil
 	}
+	throttleFillAttr(entries)
 	var keys = make([][]byte, len(entries))
 	for i, e := range entries {
 		keys[i] = m.inodeKey(e.Inode)

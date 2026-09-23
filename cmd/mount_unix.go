@@ -244,12 +244,12 @@ func watchdog(ctx context.Context, mp string) {
 				}
 			}
 			atomic.StoreInt64(&lastActive, time.Now().Unix())
-			time.Sleep(time.Second * 5)
+			time.Sleep(time.Second * 60)
 		}
 	}()
 	for ctx.Err() == nil {
 		la := atomic.LoadInt64(&lastActive)
-		if time.Since(time.Unix(la, 0)) > time.Second*30 {
+		if time.Since(time.Unix(la, 0)) > time.Minute*20 { // tolerate 20min IO hang
 			logger.Infof("mount point %q is not active for %s, start another check thread", mp, time.Since(time.Unix(la, 0)))
 			go printThreadsStack(pid)
 			go showThreadStack(agentAddr)
@@ -303,7 +303,7 @@ func checkMountpoint(name, mp, logPath string, background bool) {
 		return
 	}
 	_, oldConf, _ := loadConfig(mp)
-	mountTimeOut := 10 // default 10 seconds
+	mountTimeOut := 20 // default 10 seconds, qingyang is too far...
 	interval := 500    // check every 500 Millisecond
 	if tStr, ok := os.LookupEnv("JFS_MOUNT_TIMEOUT"); ok {
 		if t, err := strconv.ParseInt(tStr, 10, 64); err == nil {
@@ -442,7 +442,7 @@ func fuseFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "max-fuse-io",
 			Usage: "maximum size for fuse request",
-			Value: "128K",
+			Value: "1M",
 		},
 		&cli.StringFlag{
 			Name:  "umask",
@@ -484,6 +484,7 @@ func mountFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "hide-internal",
 			Usage: "hide all internal files (.accesslog, .stats, etc.)",
+			Value: true, // so that trash can survive from `rm -rf /`
 		},
 	}
 	if runtime.GOOS == "linux" {
@@ -965,8 +966,38 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 		}
 	}()
 }
+
+func kernelTunning() {
+	procTunings := map[string]string{
+		"/proc/sys/net/ipv4/ping_group_range":          "0\t2147483647",
+		"/proc/sys/net/ipv4/tcp_slow_start_after_idle": "0",
+		"/proc/sys/net/ipv4/tcp_window_scaling":        "1",
+		// "/proc/sys/net/ipv4/tcp_rmem":                  "65536\t1048576\t33554432",
+		// "/proc/sys/net/ipv4/tcp_wmem":                  "65536\t1048576\t33554432",
+		"/proc/sys/vm/vfs_cache_pressure":     "10", // prefer to cache metadata to reduce jfs overhead
+		"/proc/sys/vm/dirty_background_ratio": "1",  // we have large memories, thus flush dirty pages eagerly to avoid OOM
+	}
+	for file, value := range procTunings {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			logger.Warnf("Error reading file %s: %v", file, err)
+			continue
+		}
+		data = bytes.TrimSpace(data)
+		if string(data) != value {
+			logger.Infof("Updating %s: %q -> %q", file, string(data), value)
+			if err = os.WriteFile(file, []byte(value), 0644); err != nil {
+				logger.Warnf("Error writing to file %s: %v", file, err)
+			}
+		}
+	}
+}
+
 func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 	increaseRlimit()
+	if runtime.GOOS == "linux" {
+		kernelTunning()
+	}
 	utils.AdjustOOMKiller(-1000)
 	utils.SetIOFlusher()
 

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"path"
 	"runtime"
@@ -302,6 +303,10 @@ func (m *baseMeta) emptyDir(ctx Context, inode Ino, skipCheckTrash bool, count *
 		if st := m.Access(ctx, inode, MODE_MASK_W|MODE_MASK_X, nil); st != 0 {
 			return st
 		}
+		// shuffle entries to avoid txn conflict with other deletions
+		rand.Shuffle(len(entries), func(i, j int) {
+			entries[i], entries[j] = entries[j], entries[i]
+		})
 		var wg sync.WaitGroup
 		var statusOnce sync.Once
 		var status syscall.Errno

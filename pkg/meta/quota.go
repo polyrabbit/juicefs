@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/pkg/errors"
 )
 
@@ -179,7 +180,7 @@ func (m *baseMeta) GetDirStat(ctx Context, inode Ino) (stat *dirStat, st syscall
 }
 
 func (m *baseMeta) updateDirStat(ctx Context, ino Ino, length, space, inodes int64) {
-	if !m.getFormat().DirStats {
+	if !m.getFormat().DirStats || ino.IsTrash() { // 20260819: trash directories are shared by all clients, disable its stats to avoid too much txn conflict
 		return
 	}
 	m.dirStatsLock.Lock()
@@ -218,7 +219,7 @@ func (m *baseMeta) updateParentStat(ctx Context, inode, parent Ino, length, spac
 
 func (m *baseMeta) flushDirStat(ctx Context) {
 	defer m.sessWG.Done()
-	period := 1 * time.Second
+	period := utils.JitterIt(time.Minute)
 	if m.conf.DirStatFlushPeriod != 0 {
 		period = m.conf.DirStatFlushPeriod
 	}
@@ -255,7 +256,7 @@ func (m *baseMeta) doFlushDirStat() {
 
 func (m *baseMeta) flushStats(ctx Context) {
 	defer m.sessWG.Done()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(utils.JitterIt(time.Minute))
 	defer ticker.Stop()
 	for {
 		select {

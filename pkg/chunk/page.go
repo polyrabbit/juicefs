@@ -79,7 +79,10 @@ func (p *Page) Acquire() {
 	if pageStack {
 		p.stack = append(p.stack, debug.Stack()...)
 	}
-	atomic.AddInt32(&p.refs, 1)
+	ref := atomic.AddInt32(&p.refs, 1)
+	if ref <= 1 {
+		panic(fmt.Sprintf("acquire released page %p with refs=%d, stack: %s", p, ref-1, string(p.stack)))
+	}
 }
 
 // Release decrease the refcount

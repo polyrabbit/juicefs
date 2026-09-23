@@ -315,11 +315,15 @@ func gc(ctx *cli.Context) error {
 		}
 
 		logger.Debugf("found block %s", obj.Key())
+		pathDepth := 3
+		if format.HashPrefix {
+			pathDepth = 4
+		}
 		parts := strings.Split(obj.Key(), "/")
-		if len(parts) != 3 {
+		if len(parts) != pathDepth {
 			continue
 		}
-		name := parts[2]
+		name := parts[pathDepth-1]
 		parts = strings.Split(name, "_")
 		if len(parts) != 3 {
 			continue

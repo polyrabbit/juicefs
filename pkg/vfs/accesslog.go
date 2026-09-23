@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -55,15 +56,28 @@ func init() {
 	readers = make(map[uint64]*logReader)
 }
 
+func slowLogThreshold(method string) time.Duration {
+	switch method {
+	case "lookup", "getattr", "access", "open", "opendir",
+		"mknod", "rmdir", "symlink", "readlink", "link", "create", "setattr",
+		"setxattr", "getxattr", "listxattr", "removexattr", "statfs", "ioctl", "chflags":
+		return time.Second // align with SlowIO threshold in dataloader
+	default:
+		return time.Second * 10
+	}
+}
+
 func logit(ctx Context, method string, err syscall.Errno, format string, args ...interface{}) {
 	used := ctx.Duration()
 	opsDurationsHistogram.WithLabelValues(method).Observe(used.Seconds())
 	if err != 0 {
 		opsIOErrors.WithLabelValues(method, utils.ErrnoName(err)).Inc()
 	}
+	slowThreshold := slowLogThreshold(method)
+	needsLog := !(err == 0 || err == syscall.ENOENT || err == syscall.ENOTEMPTY || err == syscall.EWOULDBLOCK) || used >= slowThreshold
 	readerLock.RLock()
 	defer readerLock.RUnlock()
-	if len(readers) == 0 && used < time.Second*10 {
+	if len(readers) == 0 && !needsLog {
 		return
 	}
 	for i, a := range args {
@@ -77,15 +91,30 @@ func logit(ctx Context, method string, err syscall.Errno, format string, args ..
 	cmd := fmt.Sprintf(method+" "+format, args...)
 	t := utils.Now()
 	ts := t.Format("2006.01.02 15:04:05.000000")
-	cmd += fmt.Sprintf(" - %s <%.6f>", strerr(err), used.Seconds())
-	if ctx.Pid() != 0 && used >= time.Second*10 {
-		logger.Infof("slow operation: %s", cmd)
+	if needsLog {
+		if procCli := meta.FullProcOf(ctx.Pid()); len(procCli) > 0 { // no proc name in [] if we already printed full cli
+			cmd += " | " + procCli
+		}
+	} else if procName := meta.ProcOf(ctx.Pid()); procName != "" {
+		cmd += " | " + procName
 	}
-	line := []byte(fmt.Sprintf("%s [uid:%d,gid:%d,pid:%d] %s\n", ts, ctx.Uid(), ctx.Gid(), ctx.Pid(), cmd))
+	slow := ""
+	if used >= slowThreshold {
+		slow = "[SLOW!] "
+	}
+	cmd += fmt.Sprintf(" | %s%s <%.6f>", slow, strerr(err), used.Seconds()) // keep latency last field so `profile` command can parse it.
+	container := ""
+	if cid := meta.ContainerIDOf(ctx.Pid()); cid != "" {
+		container = fmt.Sprintf(",cid:%s", cid)
+	}
+	line := fmt.Sprintf("[uid:%d,gid:%d,pid:%d%s] %s", ctx.Uid(), ctx.Gid(), ctx.Pid(), container, cmd)
 
+	if needsLog {
+		logger.Infoln(line)
+	}
 	for _, r := range readers {
 		select {
-		case r.buffer <- line:
+		case r.buffer <- []byte(fmt.Sprintf("%s %s\n", ts, line)):
 		default:
 		}
 	}

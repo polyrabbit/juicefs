@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path"
 	"reflect"
@@ -62,7 +63,7 @@ var (
 		"db":    40960,
 	}
 	maxCompactSlices  = 1000
-	maxSlices         = 2500
+	maxSlices         = 64                                       // Lowered to apply write backpressure earlier when compaction falls behind.
 	inodeNeedPrefetch = uint64(utils.JitterIt(inodeBatch * 0.1)) // Add jitter to reduce probability of txn conflicts
 )
 
@@ -329,8 +330,6 @@ type baseMeta struct {
 	prefetchMu       sync.Mutex
 	prefetchedInodes freeID
 
-	fillAttrThrottle prometheus.Counter
-
 	usedSpaceG    prometheus.Gauge
 	usedInodesG   prometheus.Gauge
 	trashOverdueG prometheus.Gauge
@@ -412,6 +411,16 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 			Name: "total_inodes",
 			Help: "Total number of inodes.",
 		}),
+		publishDrops: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "publish_cache_provider_drops",
+			Help: "dropped publish requests",
+		}),
+		publishBatch: prometheus.NewHistogram(
+			prometheus.HistogramOpts{
+				Name:    "publish_cache_provider_batch_size",
+				Help:    "Bucketed histogram of the batch size of cache provider publish requests",
+				Buckets: []float64{1, 2, 4, 8, 10, 14, 18, 22, 26, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 110, 120, 140, 160, 180, 200, 500, 1000},
+			}),
 		txDist: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "transaction_durations_histogram_seconds",
 			Help:    "Transactions latency distributions.",
@@ -551,7 +560,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 	if reg == nil {
 		return
 	}
-
+	registerThrottleMetrics(reg)
 	reg.MustRegister(m.usedSpaceG)
 	reg.MustRegister(m.usedInodesG)
 	reg.MustRegister(m.totalSpaceG)
@@ -601,7 +610,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 				m.totalInodesG.Set(float64(iused + iavail))
 			}
 			m.updateQuotaMetrics()
-			utils.SleepWithJitter(time.Second * 10)
+			utils.SleepWithJitter(time.Second * 30)
 		}
 	}()
 
@@ -751,9 +760,18 @@ func (m *baseMeta) newSessionInfo() []byte {
 	if err != nil {
 		logger.Warnf("Failed to get hostname: %s", err)
 	}
-	ips, err := utils.FindLocalIPs(m.conf.NetworkInterfaces...)
+	// Kernel network configuration lookup may hang; use a timeout here to avoid blocking mounts.
+	var foundIPs []net.IP
+	err = utils.WithTimeout(context.Background(), func(context.Context) error {
+		var findErr error
+		foundIPs, findErr = utils.FindLocalIPs(m.conf.NetworkInterfaces...)
+		return findErr
+	}, 3*time.Second)
+	var ips []net.IP
 	if err != nil {
 		logger.Warnf("Failed to get local IP: %s", err)
+	} else {
+		ips = foundIPs
 	}
 	addrs := make([]string, 0, len(ips))
 	for _, i := range ips {
@@ -847,6 +865,9 @@ func (m *baseMeta) NewSession(record bool) error {
 	}
 
 	m.loadQuotas()
+	if kvmeta, ok := m.en.(*kvMeta); ok {
+		kvmeta.flushCacheProvider(ctx) // must start after getting session id
+	}
 
 	m.sessWG.Add(4)
 	go m.flushStats(ctx)
@@ -2125,7 +2146,7 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 		return
 	}
 
-	if attr.Flags&FlagImmutable != 0 || attr.Parent > TrashInode {
+	if attr.Flags&FlagImmutable != 0 { // || attr.Parent > TrashInode {
 		if flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 {
 			return syscall.EPERM
 		}
@@ -2186,7 +2207,7 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 
 	*slices = buildSlice(ss)
 	m.of.CacheChunk(inode, indx, *slices)
-	if !m.conf.ReadOnly && (len(ss) >= 5 || len(*slices) >= 5) {
+	if len(ss) >= 5 || len(*slices) >= 5 { // should compact on whatever m.conf.ReadOnly is to improve read performance
 		tierID := -1
 		if f != nil {
 			tierID = int(f.attr.Tier)
@@ -2242,7 +2263,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	if st == 0 {
 		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
-		if numSlices%100 == 99 || numSlices > 350 {
+		if numSlices%10 == 9 || numSlices >= maxSlices {
 			if numSlices < maxSlices {
 				go m.compactChunk(inode, indx, false, false, int(attr.Tier))
 			} else {

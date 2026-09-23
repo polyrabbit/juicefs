@@ -20,10 +20,10 @@ import "github.com/juicedata/juicefs/pkg/utils"
 
 type slice struct {
 	id    uint64
-	size  uint32
-	off   uint32
-	len   uint32
-	pos   uint32
+	size  uint32 // slice size
+	off   uint32 // always 0
+	len   uint32 // slice size, should equal `size`
+	pos   uint32 // offset within a chunk
 	left  *slice
 	right *slice
 }

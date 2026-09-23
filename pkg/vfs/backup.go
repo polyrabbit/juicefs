@@ -121,7 +121,7 @@ func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTra
 	if m.Name() == "tikv" {
 		threads = 10
 	}
-	err = m.DumpMeta(zw, 0, threads, false, fast, skipTrash) // force dump the whole tree
+	err = m.DumpMeta(zw, 0, threads, true, fast, skipTrash) // force dump the whole tree
 	_ = zw.Close()
 	if err != nil {
 		return "", err

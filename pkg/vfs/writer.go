@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -52,10 +53,10 @@ type DataWriter interface {
 type sliceWriter struct {
 	id      uint64
 	chunk   *chunkWriter
-	off     uint32
-	length  uint32
-	soff    uint32
-	slen    uint32
+	off     uint32 // offset within a chunk
+	length  uint32 // slice size, updated on freeze
+	soff    uint32 // always 0
+	slen    uint32 // written size, updated per write
 	writer  chunk.Writer
 	freezed bool
 	done    bool
@@ -334,9 +335,18 @@ func (f *fileWriter) Write(ctx meta.Context, off uint64, data []byte) syscall.Er
 	if f.w.usedBufferSize() > f.w.bufferSize {
 		// slow down
 		time.Sleep(time.Millisecond * 10)
+		start := time.Now()
 		for f.w.usedBufferSize() > f.w.bufferSize*2 {
 			time.Sleep(time.Millisecond * 100)
+			if time.Since(start) > time.Minute*5 {
+				logger.Warnf("Write buffer used %s, waited for %s", humanize.IBytes(uint64(f.w.usedBufferSize())), time.Since(start))
+				start = time.Now()
+			}
 		}
+	}
+	if f.err != 0 { // f.err is already dirty, not need to upload and fail again
+		logger.Warnf("Write %d got previous error: %s", f.inode, f.err)
+		return f.err
 	}
 
 	s := time.Now()
@@ -391,8 +401,8 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 
 	var err syscall.Errno
 	var wait = time.Second * time.Duration((f.w.maxRetries+2)*(f.w.maxRetries+2)/2)
-	if wait < time.Minute*5 {
-		wait = time.Minute * 5
+	if wait < time.Minute*30 { // when there are many small pending slices (~300KiB, random write), 5min is not enough to flush they all, even when a single put is fast - most of them will be blocked in write-stall
+		wait = time.Minute * 30
 	}
 	var deadline = time.Now().Add(wait)
 	for len(f.chunks) > 0 && err == 0 {
