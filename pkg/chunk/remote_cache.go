@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -557,10 +556,10 @@ func alignedRemoteRange(off, length, blockSize int) (int, int, error) {
 	if off < 0 || length <= 0 || off+length > blockSize {
 		return 0, 0, fmt.Errorf("invalid range: offset %d, length %d, block size %d", off, length, blockSize)
 	}
-	start := off / csBlock * csBlock
+	start := off / object.ChunkChecksumSize * object.ChunkChecksumSize
 	end := off + length
-	if r := end % csBlock; r != 0 {
-		end += csBlock - r
+	if r := end % object.ChunkChecksumSize; r != 0 {
+		end += object.ChunkChecksumSize - r
 		if end > blockSize {
 			end = blockSize
 		}
@@ -573,7 +572,7 @@ func decodeChunkChecksums(encoded string, wireLen int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	expectedLen := (wireLen + csBlock - 1) / csBlock * crc32.Size
+	expectedLen := (wireLen + object.ChunkChecksumSize - 1) / object.ChunkChecksumSize * crc32.Size
 	if len(raw) != expectedLen {
 		return nil, fmt.Errorf("decoded length %d, want %d", len(raw), expectedLen)
 	}
@@ -865,116 +864,21 @@ func (f *httpFile) ReadAt(p []byte, off int64) (n int, err error) {
 		return 0, fmt.Errorf("unexpected content length: %d, expect: %d", f.resp.ContentLength, f.wireLen)
 	}
 	head := f.off - f.wireOff
-	if len(f.checksums) == 0 { // [unlikely] nothing to verify: discard the head padding, deferred drainResponse eats the tail
-		if head > 0 {
-			if _, err = io.CopyN(io.Discard, f.resp.Body, int64(head)); err != nil {
-				return 0, fmt.Errorf("read data from %s failed: %w", f.url, err)
-			}
-		}
-		if n, err = io.ReadFull(f.resp.Body, p); err != nil {
+	reader := f.resp.Body
+	if len(f.checksums) != 0 {
+		reader = object.NewChunkChecksumReader(reader, f.url, f.checksums, int64(f.wireLen), int64(head), int64(f.len))
+	} else if head > 0 { // [unlikely] without CRCs, drainResponse consumes the tail padding.
+		if _, err = io.CopyN(io.Discard, reader, int64(head)); err != nil {
 			return 0, fmt.Errorf("read data from %s failed: %w", f.url, err)
 		}
-		return n, nil
 	}
-	tail := f.wireLen - head - f.len
-	var scratch *Page
-	if head > 0 || tail > 0 {
-		scratch = NewOffPage(head + tail) // used to consume crc paddings, so we only copy once
-		defer scratch.Release()
-	}
-
-	verifier := chunkCRCVerifier{expectedChecksums: f.checksums, startOffset: f.wireOff}
-
-	if head > 0 {
-		if _, err = io.ReadFull(f.resp.Body, scratch.Data[:head]); err != nil {
-			return 0, fmt.Errorf("read data from %s failed: %w", f.url, err)
+	if n, err = io.ReadFull(reader, p); err != nil {
+		if errors.Is(err, object.ErrChecksum) {
+			f.pcErrors.WithLabelValues(f.host, http.MethodGet, "crc-mismatch", strconv.Itoa(f.resp.StatusCode)).Inc()
 		}
-		if err = verifier.update(scratch.Data[:head]); err != nil {
-			return 0, f.reportChecksumError(err)
-		}
-	}
-	if n, err = io.ReadFull(f.resp.Body, p); err != nil {
 		return 0, fmt.Errorf("read data from %s failed: %w", f.url, err)
 	}
-	if err = verifier.update(p); err != nil {
-		return 0, f.reportChecksumError(err)
-	}
-	if tail > 0 {
-		if _, err = io.ReadFull(f.resp.Body, scratch.Data[head:]); err != nil {
-			return 0, fmt.Errorf("read data from %s failed: %w", f.url, err)
-		}
-		if err = verifier.update(scratch.Data[head:]); err != nil {
-			return 0, f.reportChecksumError(err)
-		}
-	}
-	if err = verifier.finish(); err != nil {
-		return 0, f.reportChecksumError(err)
-	}
 	return n, nil
-}
-
-// chunkCRCVerifier consumes one response range in arbitrary-sized pieces.
-// It keeps the CRC state for the current 32 KiB chunk and compares each
-// completed chunk with the corresponding big-endian checksum from http header.
-type chunkCRCVerifier struct {
-	expectedChecksums []byte
-	startOffset       int
-
-	chunkIndex   int
-	bytesInChunk int
-	crc          uint32
-}
-
-// update accepts consecutive pieces of the same response body. A piece may
-// end in the middle of a chunk; the state is carried into the next call.
-func (v *chunkCRCVerifier) update(data []byte) error {
-	for len(data) > 0 {
-		size := min(len(data), csBlock-v.bytesInChunk)
-		v.crc = crc32.Update(v.crc, crc32c, data[:size])
-		data = data[size:]
-		v.bytesInChunk += size
-		if v.bytesInChunk == csBlock {
-			if err := v.finishChunk(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// finish verifies the final short chunk, if any, and confirms that every
-// checksum supplied by the server was consumed.
-func (v *chunkCRCVerifier) finish() error {
-	if v.bytesInChunk != 0 {
-		if err := v.finishChunk(); err != nil {
-			return err
-		}
-	}
-	if v.chunkIndex*crc32.Size != len(v.expectedChecksums) {
-		return fmt.Errorf("checksum count %d does not match data chunks %d", len(v.expectedChecksums)/crc32.Size, v.chunkIndex)
-	}
-	return nil
-}
-
-func (v *chunkCRCVerifier) finishChunk() error {
-	checksumOffset := v.chunkIndex * crc32.Size
-	if checksumOffset+crc32.Size > len(v.expectedChecksums) {
-		return fmt.Errorf("checksum count %d is less than data chunks %d", len(v.expectedChecksums)/crc32.Size, v.chunkIndex+1)
-	}
-	expected := binary.BigEndian.Uint32(v.expectedChecksums[checksumOffset:])
-	if v.crc != expected {
-		return fmt.Errorf("data checksum %d != expect %d at chunk offset %d", v.crc, expected, v.startOffset+v.chunkIndex*csBlock)
-	}
-	v.chunkIndex++
-	v.bytesInChunk = 0
-	v.crc = 0
-	return nil
-}
-
-func (f *httpFile) reportChecksumError(err error) error {
-	logger.Warnf("Data checksum mismatch for %s at offset %d-%d: %s", f.url, f.wireOff, f.wireOff+f.wireLen, err)
-	f.pcErrors.WithLabelValues(f.host, http.MethodGet, "crc-mismatch", strconv.Itoa(f.resp.StatusCode)).Inc()
-	return err
 }
 
 func (f *httpFile) Close() error {

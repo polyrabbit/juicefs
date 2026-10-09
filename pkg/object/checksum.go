@@ -61,7 +61,7 @@ func parseChecksumMode(query url.Values) (checksumMode, error) {
 		level = "none"
 	}
 	if level == "" {
-		level = "full" // default mode
+		level = "extend" // default mode
 	}
 	switch level {
 	case "none":
